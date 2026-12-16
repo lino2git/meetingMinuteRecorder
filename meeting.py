@@ -70,9 +70,9 @@ PROMPTS = {
     "zh": {
         "whisper": "以下是繁體中文的會議記錄，內容夾雜台語與 English 專有名詞。",
         "note": """你是會議記錄員。以下是會議剛結束的一段逐字稿（語音辨識產生，可能有錯字，
-台語部分常誤轉，不確定處標註「(待確認)」）。請用繁體中文，不超過 3 行：
+台語部分常誤轉，不確定處標註「(待確認)」）。請用繁體中文（不得使用簡體字），不超過 3 行：
 - 這段在討論什麼
-- 有無決議、待辦或問題（沒有就不用寫）
+- 決議、待辦或問題：逐字稿沒有明確提到的，一律寫「無」，不要推測或編造
 
 前一段的重點（供接續上下文）：{prev}
 
@@ -87,6 +87,10 @@ PROMPTS = {
 3. 已達成的共識或決議
 4. 尚未解決的問題
 
+規則：
+- 必須使用繁體中文，不得使用簡體字。
+- 逐字稿沒有明確提到的決議與待辦，一律寫「無」，不要推測或編造。
+
 逐字稿：
 {text}
 """,
@@ -98,7 +102,9 @@ PROMPTS = {
 ## 待辦事項（負責人 / 期限；逐字稿未提及則寫「未指定」）
 ## 待釐清事項
 
-不要編造逐字稿沒有的內容。
+規則：
+- 必須使用繁體中文，不得使用簡體字。
+- 不要編造逐字稿沒有的內容；「決議事項」與「待辦事項」只寫摘要中明確提到的，沒有就寫「無」。
 
 各階段摘要：
 {text}
@@ -259,6 +265,9 @@ def transcribe(model, audio, args, offset: float = 0.0, tail: str = ""):
         initial_prompt=whisper_prompt(args, tail) or None,
         vad_filter=True,
         beam_size=args.beam_size,
+        no_repeat_ngram_size=args.no_repeat_ngram_size,
+        repetition_penalty=args.repetition_penalty,
+        condition_on_previous_text=args.condition_on_previous_text,
     )
     result = []
     for s in segs:
@@ -347,8 +356,14 @@ class Analyzer:
             return None
         print("📋 產生最終會議記錄...")
         combined = "\n\n".join(f"### {l}\n{b}" for l, b in self.stages)
+        margs = self.args
+        if self.args.minutes_backend:  # 最終會議記錄改用另一個 backend / 模型
+            margs = argparse.Namespace(**vars(self.args))
+            margs.backend = self.args.minutes_backend
+            margs.llm_model = self.args.minutes_model
+            margs.base_url = None
         try:
-            return ask_llm(self.P["minutes"].format(text=combined), self.args)
+            return ask_llm(self.P["minutes"].format(text=combined), margs)
         except Exception as e:
             print(f"⚠️ 會議記錄產生失敗：{e}")
             return None
@@ -487,6 +502,12 @@ def build_parser():
     g.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     g.add_argument("--compute-type", default=None, help="預設：GPU float16、CPU int8；VRAM 吃緊可用 int8_float16")
     g.add_argument("--beam-size", type=int, default=5)
+    g.add_argument("--no-repeat-ngram-size", type=int, default=0,
+                   help="防止重複句，例如 8；0=關閉。台語模型建議設 8")
+    g.add_argument("--repetition-penalty", type=float, default=1.0,
+                   help="重複懲罰，1.0=關閉；出現重複句可試 1.1")
+    g.add_argument("--condition-on-previous-text", action=argparse.BooleanOptionalAction, default=True,
+                   help="是否參考前文；重複句嚴重時可用 --no-condition-on-previous-text")
     g.add_argument("--vocab", default="", help="專有名詞提示，如 \"Kubernetes, 台積電, OKR\"，可提升辨識")
     g.add_argument("--whisper-prompt", default=None, help="自訂 Whisper 提示詞（覆蓋預設）")
 
@@ -504,6 +525,9 @@ def build_parser():
                    help="ollama 位址，或 openai 相容服務位址（LM Studio、vLLM 等）")
     g.add_argument("--api-key-env", default=None, help="存放 API key 的環境變數名稱（預設用各家官方名稱）")
     g.add_argument("--num-ctx", type=int, default=8192, help="ollama 上下文長度")
+    g.add_argument("--minutes-backend", default=None, choices=["ollama", "claude", "openai"],
+                   help="最終會議記錄改用另一個 backend（例如平常用本機，最後一次用 claude）")
+    g.add_argument("--minutes-model", default=None, help="最終會議記錄使用的模型（搭配 --minutes-backend）")
     g.add_argument("--output-lang", default="auto", choices=["auto", "zh", "en"],
                    help="摘要與會議記錄的語言；auto：--language en 用英文，其餘用繁中")
     return p

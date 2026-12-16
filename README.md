@@ -42,13 +42,8 @@ setx OPENAI_API_KEY "你的key"
 
 ## 2. 快速開始
 
-.venv\Scripts\python.exe meeting.py device
-.venv\Scripts\python.exe meeting.py batch --mic 1
-.venv\Scripts\python.exe meeting.py live --mic 1
 .venv\Scripts\python.exe meeting.py batch --mic 1 --llm-model qwen2.5:7b
 
-
-.venv\Scripts\python.exe meeting.py process --audio meetings\20261215_1434\audio.wav
 
 ```powershell
 python meeting.py devices                 # 先找出麥克風編號
@@ -101,6 +96,9 @@ python meeting.py process --audio 短錄音.m4a --backend none
 | `--device` | `auto` | `auto` 自動偵測；`cuda` 強制用 NVIDIA 顯卡；`cpu` 強制用 CPU |
 | `--compute-type` | GPU：`float16`；CPU：`int8` | 運算精度。顯示卡記憶體不足可改 `int8_float16` |
 | `--beam-size` | `5` | 搜尋寬度，越大越準但越慢，一般不用改 |
+| `--no-repeat-ngram-size` | `0`（關閉） | 防止同一句話重複出現；台語模型建議設 `8` |
+| `--repetition-penalty` | `1.0`（關閉） | 重複懲罰，仍有重複句時可試 `1.1` |
+| `--condition-on-previous-text` / `--no-condition-on-previous-text` | 開啟 | 是否參考前文；重複句嚴重時可關閉 |
 | `--vocab "詞1, 詞2"` | 空 | 專有名詞／人名／產品名提示，能減少誤辨 |
 | `--whisper-prompt 文字` | 依語言內建 | 自訂 Whisper 提示詞，會取代內建提示 |
 
@@ -121,6 +119,8 @@ python meeting.py process --audio 短錄音.m4a --backend none
 | `--base-url 網址` | ollama：`http://localhost:11434` | ollama 位址，或 openai 相容服務（LM Studio、vLLM 等）的位址 |
 | `--api-key-env 變數名` | 各家官方變數名 | 指定存放 API key 的環境變數 |
 | `--num-ctx 數字` | `8192` | 僅 ollama：上下文長度。調大可處理更長逐字稿，但更吃顯示卡記憶體 |
+| `--minutes-backend` | 同 `--backend` | 最終會議記錄改用另一個 backend（`ollama` / `claude` / `openai`），例如平常用本機免費模型，最後一次用 Claude |
+| `--minutes-model 名稱` | 該 backend 的預設模型 | 搭配 `--minutes-backend` 指定最終會議記錄用的模型 |
 | `--output-lang` | `auto` | 摘要與會議記錄語言：`zh` 繁體中文、`en` 英文；`auto` 時 `--language en` 用英文，其餘用繁體中文 |
 
 ---
