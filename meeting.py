@@ -32,6 +32,7 @@ import os
 import queue
 import shutil
 import threading
+import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -190,6 +191,25 @@ def chunk_by_time(segments, seconds: float):
 
 
 # ======================= 錄音 =======================
+def set_title(text: str) -> None:
+    """Windows：把已錄音時間顯示在視窗標題列（不會干擾輸出的文字）。"""
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW(text)
+        except Exception:
+            pass
+
+
+def show_status(elapsed: int, live: bool) -> None:
+    label = fmt_time(elapsed)
+    set_title(f"錄音中 {label}")
+    if not live:  # record / batch：同一行即時更新
+        print(f"\r● 錄音中 {label}  (Ctrl+C 結束)", end="", flush=True)
+    elif elapsed and elapsed % 60 == 0:  # live：輸出較多，每分鐘印一行就好
+        print(f"● 已錄音 {label}")
+
+
 def recorder(out_wav, chunk_q, stop, chunk_sec, mic):
     """持續錄音寫入完整 wav；若 chunk_q 不是 None，每 chunk_sec 秒送一段給轉錄執行緒。"""
     import sounddevice as sd
@@ -205,7 +225,12 @@ def recorder(out_wav, chunk_q, stop, chunk_sec, mic):
         with sf.SoundFile(out_wav, "w", samplerate=SR, channels=1, subtype="PCM_16") as f, \
                 sd.InputStream(samplerate=SR, channels=1, dtype="int16", device=mic, callback=cb):
             print("🎙️  錄音中... 按 Ctrl+C 結束")
+            t0, last_tick = time.time(), -1
             while not stop.is_set() or not audio_q.empty():
+                elapsed = int(time.time() - t0)
+                if elapsed != last_tick and not stop.is_set():
+                    last_tick = elapsed
+                    show_status(elapsed, live=chunk_q is not None)
                 try:
                     data = audio_q.get(timeout=0.5)
                 except queue.Empty:
@@ -258,7 +283,8 @@ def load_whisper(args):
 
 
 def transcribe(model, audio, args, offset: float = 0.0, tail: str = ""):
-    lang = None if args.language == "auto" else args.language
+    lang = None if (args.language == "auto" or args.multilingual) else args.language
+    extra = {"multilingual": True} if args.multilingual else {}  # 每個片段各自偵測語言
     segs, _ = model.transcribe(
         audio,
         language=lang,
@@ -268,6 +294,7 @@ def transcribe(model, audio, args, offset: float = 0.0, tail: str = ""):
         no_repeat_ngram_size=args.no_repeat_ngram_size,
         repetition_penalty=args.repetition_penalty,
         condition_on_previous_text=args.condition_on_previous_text,
+        **extra,
     )
     result = []
     for s in segs:
@@ -508,6 +535,8 @@ def build_parser():
                    help="重複懲罰，1.0=關閉；出現重複句可試 1.1")
     g.add_argument("--condition-on-previous-text", action=argparse.BooleanOptionalAction, default=True,
                    help="是否參考前文；重複句嚴重時可用 --no-condition-on-previous-text")
+    g.add_argument("--multilingual", action="store_true",
+                   help="實驗性：每個片段各自偵測語言（會忽略 --language），適合整段英文和整段中文交替的會議")
     g.add_argument("--vocab", default="", help="專有名詞提示，如 \"Kubernetes, 台積電, OKR\"，可提升辨識")
     g.add_argument("--whisper-prompt", default=None, help="自訂 Whisper 提示詞（覆蓋預設）")
 

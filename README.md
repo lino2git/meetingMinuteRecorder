@@ -44,7 +44,6 @@ setx OPENAI_API_KEY "你的key"
 
 .venv\Scripts\python.exe meeting.py batch --mic 1 --llm-model qwen2.5:7b
 
-
 ```powershell
 python meeting.py devices                 # 先找出麥克風編號
 python meeting.py record --mic 1          # 只錄音
@@ -99,6 +98,7 @@ python meeting.py process --audio 短錄音.m4a --backend none
 | `--no-repeat-ngram-size` | `0`（關閉） | 防止同一句話重複出現；台語模型建議設 `8` |
 | `--repetition-penalty` | `1.0`（關閉） | 重複懲罰，仍有重複句時可試 `1.1` |
 | `--condition-on-previous-text` / `--no-condition-on-previous-text` | 開啟 | 是否參考前文；重複句嚴重時可關閉 |
+| `--multilingual` | 關閉 | 實驗性：每個片段各自偵測語言，會忽略 `--language`。適合整段英文、整段中文交替的會議；不適合同一句夾雜多種語言或台語 |
 | `--vocab "詞1, 詞2"` | 空 | 專有名詞／人名／產品名提示，能減少誤辨 |
 | `--whisper-prompt 文字` | 依語言內建 | 自訂 Whisper 提示詞，會取代內建提示 |
 
