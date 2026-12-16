@@ -1,0 +1,14 @@
+{
+  "title": "週會",
+  "language": "zh",
+  "vocab": "",
+  "whisper_model": "large-v3",
+  "device": "auto",
+  "chunk_min": 5,
+  "stage_minutes": 10,
+  "chunk_notes": true,
+  "backend": "ollama",
+  "llm_model": "qwen2.5:3b",
+  "num_ctx": 8192,
+  "outdir": "meetings"
+}

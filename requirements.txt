@@ -1,0 +1,22 @@
+# 會議小幫手 meeting.py 所需套件
+# 安裝：pip install -r requirements.txt
+# 建議 Python 3.10 ~ 3.12（3.9 為最低需求）
+
+# --- 核心（必裝）---
+faster-whisper
+av<16          # av 19 起移除 metadata_errors 參數，會讓 faster-whisper 讀檔失敗
+numpy
+sounddevice
+soundfile
+reportlab
+requests
+
+# --- NVIDIA 顯示卡加速（Windows / Linux，有 RTX 顯卡才需要）---
+# 沒有 NVIDIA 顯卡可刪除這兩行，改用 --device cpu
+nvidia-cublas-cu12; sys_platform == "win32" or sys_platform == "linux"
+nvidia-cudnn-cu12; sys_platform == "win32" or sys_platform == "linux"
+
+# --- LLM 分析（依 --backend 選用，不用的可以刪掉）---
+anthropic    # --backend claude
+openai       # --backend openai（也可連 LM Studio 等相容服務）
+# --backend ollama 不需要額外套件，只要另外安裝 Ollama 程式
