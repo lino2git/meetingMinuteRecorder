@@ -1,0 +1,47 @@
+// 會議小幫手設定檔（可寫註解）。用法：python meeting.py live --config meeting_config.jsonc
+// 優先順序：命令列參數 > 這個設定檔 > 程式內建預設值。
+// 例如設定檔寫 qwen2.5:3b，但指令加了 --llm-model qwen2.5:7b，實際會用 7b。
+// 不想設定的欄位直接刪掉，或寫 null，就會用預設值。
+{
+  // ───────── 基本 ─────────
+  "title": "週會",              // PDF 標題
+  "outdir": "meetings",         // 輸出資料夾；每場會議會在裡面建立「年月日_時分」子資料夾
+  "mic": null,                  // 麥克風編號或名稱（見 python meeting.py devices）。null：開始前讓你選
+  "non_interactive": false,     // true：不詢問麥克風、不等 Enter，用系統預設麥克風立刻錄音
+  "prompts": "default",         // 提示詞組：prompts.py 裡的組名，或自己寫的 JSON 檔路徑
+
+  // ───────── 語音辨識（asr.py）─────────
+  "language": "zh",             // zh=中文（台語、中英夾雜也用 zh）/ en=純英文 / ja… / auto=自動偵測（單一語言，不適合夾雜）
+  "asr": "faster-whisper",      // 辨識引擎：faster-whisper / hf-whisper / 外掛註冊的名稱
+  "asr_model": "large-v3",      // 錄音中使用的模型：模型名稱、Hugging Face 名稱或本機資料夾；null=引擎預設（GPU large-v3、CPU small）
+                                //   台語可改成 Breeze-ASR-26 的 CTranslate2 版本（見說明；請先確認可載入）
+  "final_pass": true,           // 停止後是否把整場錄音重轉一次（false：直接用錄音中轉出的文字，省時間但較不準）
+  "final_asr": null,            // 整場轉文字改用另一個引擎；null=同錄音中
+  "final_asr_model": null,      // 整場轉文字改用另一個模型；null=同錄音中。例：錄音中 small（快），整場用 large-v3 或台語模型（準）
+  "batch_size": 8,              // 整場轉文字的批次大小，越大越快、越吃顯示卡記憶體；0=關閉批次；爆記憶體就調小
+  "device": "auto",             // auto / cuda / cpu
+  "compute_type": null,         // null：GPU float16、CPU int8；顯示卡記憶體吃緊可用 "int8_float16"
+  "beam_size": 5,               // 搜尋寬度，越大越準但越慢
+  "no_repeat_ngram_size": 0,    // 防止同一句重複很多遍，0=關閉；台語模型（Breeze-ASR-26）建議 8
+  "repetition_penalty": 1.0,    // 重複懲罰，1.0=關閉；出現重複句可試 1.1
+  "condition_on_previous_text": true,  // 辨識時是否參考前文；重複句嚴重時改 false（批次模式本來就不參考前文）
+  "multilingual": false,        // 實驗性：每個片段各自偵測語言，適合整段英文、整段中文交替的會議
+  "vocab": "",                  // 專有名詞提示，如 "Kubernetes, 台積電, OKR"，可提升辨識（部分模型不支援）
+  "asr_prompt": null,           // 自訂辨識引導文字；null=使用提示詞檔裡的 asr_hint
+
+  // ───────── 處理節奏 ─────────
+  "chunk_min": 5,               // 錄音中每幾分鐘轉一次文字（live 模式）；越小越即時，但 GPU 負擔越頻繁
+  "chunk_notes": true,          // 錄音中每段轉完後，是否立刻請 AI 做重點摘要
+  "stage_minutes": 10,          // 整場轉完後，每幾分鐘做一次階段性總結
+
+  // ───────── AI 分析（LLM）─────────
+  "backend": "ollama",          // ollama（本機免費）/ claude / openai / none（只轉文字，不做 AI 分析）
+  "llm_model": "qwen2.5:3b",    // 模型名稱。這只是設定檔的預設值，命令列的 --llm-model 會覆蓋它。
+                                // 用 ollama 的話要先下載：ollama pull qwen2.5:7b
+  "base_url": null,             // ollama 位址（預設 http://localhost:11434），或 openai 相容服務的位址
+  "api_key_env": null,          // 存放 API key 的環境變數名稱；null=用各家官方名稱（ANTHROPIC_API_KEY / OPENAI_API_KEY）
+  "num_ctx": 8192,              // ollama 的上下文長度（影響能吃多長的逐字稿，也影響顯示卡記憶體用量）
+  "minutes_backend": null,      // 最終會議記錄改用另一個 backend，例如 "claude"；null=同上面的 backend
+  "minutes_model": null,        // 最終會議記錄用的模型（搭配 minutes_backend 才有效）
+  "output_lang": "auto"         // 摘要與會議記錄的語言：auto（language 為 en 用英文，其餘用繁中）/ zh / en
+}
