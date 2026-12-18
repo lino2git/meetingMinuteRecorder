@@ -43,6 +43,7 @@ setx OPENAI_API_KEY "你的key"
 ## 2. 快速開始
 
 .venv\Scripts\python.exe meeting.py batch --mic 1 --llm-model qwen2.5:7b
+.venv\Scripts\python.exe meeting.py live --asr-model phate334/Breeze-ASR-26-int8-CT2 --no-repeat-ngram-size 8
 
 ```powershell
 python meeting.py devices                 # 先找出麥克風編號
