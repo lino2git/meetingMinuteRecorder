@@ -57,7 +57,7 @@ def reduce_blocks(blocks, P, margs, budget: int, log=print):
                 new_blocks.append(joined)
                 continue
             try:
-                new_blocks.append(llm.ask_llm(render(P["condense"], text=joined, lines=12), margs))
+                new_blocks.append(llm.ask_llm(render(P["condense"], text=joined, lines=12), margs, label="壓縮摘要"))
             except Exception as e:
                 log(f"⚠️ 壓縮失敗，改用截斷：{e}")
                 new_blocks.append(joined[:limit])
@@ -79,7 +79,7 @@ def minutes_full(args, P, segments, stages, log=print):
     try:
         if estimate_tokens(transcript) + RESERVE <= budget:
             log("📋 [版本1 逐字稿版] 逐字稿放得進模型上下文，一次輸入產生會議記錄...")
-            text = llm.ask_llm(render(P["minutes_direct"], text=transcript), margs)
+            text = llm.ask_llm(render(P["minutes_direct"], text=transcript), margs, label="會議記錄（逐字稿版）")
             return {"stem": "minutes_transcript", "label": "會議記錄（逐字稿版）",
                     "note": "產生方式：整場逐字稿一次輸入", "text": text, "extra": [], "files": {}}
         if not stages:
@@ -87,7 +87,7 @@ def minutes_full(args, P, segments, stages, log=print):
             return None
         log("📋 [版本1 逐字稿版] 逐字稿超過模型上下文，改用分段摘要→逐層壓縮→整合...")
         blocks = reduce_blocks([f"### {l}\n{b}" for l, b in stages], P, margs, budget, log)
-        text = llm.ask_llm(render(P["minutes"], text=_fit("\n\n".join(blocks), budget)), margs)
+        text = llm.ask_llm(render(P["minutes"], text=_fit("\n\n".join(blocks), budget)), margs, label="會議記錄（逐字稿版・整合）")
         return {"stem": "minutes_transcript", "label": "會議記錄（逐字稿版）",
                 "note": "產生方式：逐字稿超過模型上下文，已自動改用分段摘要後整合",
                 "text": text, "extra": [("階段性摘要", "")] + list(stages), "files": {}}
@@ -175,7 +175,7 @@ def minutes_topics(args, P, segments, stages, notes, log=print):
         summaries = _fit(summaries or note_block, budget)
 
         log("📋 [版本2 議題回查版] 步驟 1/3：建立議題清單...")
-        raw = llm.ask_llm(render(P["topics_extract"], text=summaries, max_topics=args.max_topics), margs)
+        raw = llm.ask_llm(render(P["topics_extract"], text=summaries, max_topics=args.max_topics), margs, label="議題清單")
         topics = parse_topics(raw)
         if not topics:
             log("⚠️ [版本2] 模型沒有輸出可解析的議題清單，略過（可換較大的模型，或用 --minutes-backend 指定）。")
@@ -196,7 +196,7 @@ def minutes_topics(args, P, segments, stages, notes, log=print):
                 continue
             log(f"📋 [版本2] 步驟 2/3：回查並整理議題 {n}/{len(main)}「{t['name']}」（{info['segments']} 句逐字稿）...")
             try:
-                body = llm.ask_llm(render(P["topic_detail"], topic=t["name"], text=excerpt), margs)
+                body = llm.ask_llm(render(P["topic_detail"], topic=t["name"], text=excerpt), margs, label=f"議題「{t['name']}」")
             except Exception as e:
                 log(f"   ⚠️ 議題「{t['name']}」整理失敗：{e}")
                 other.append(f"{t['name']}（整理失敗）")
@@ -209,7 +209,7 @@ def minutes_topics(args, P, segments, stages, notes, log=print):
         log("📋 [版本2] 步驟 3/3：整合成會議記錄...")
         cap = max(300, (budget - RESERVE) // len(details))  # 每個議題整理最多佔的字數（保守以字元計）
         combined = "\n\n".join(f"### {name}\n{body[:cap]}" for name, body in details)
-        text = llm.ask_llm(render(P["minutes_topics"], text=combined, other="、".join(other) or "無"), margs)
+        text = llm.ask_llm(render(P["minutes_topics"], text=combined, other="、".join(other) or "無"), margs, label="會議記錄（議題回查版）")
         return {"stem": "minutes_topics", "label": "會議記錄（議題回查版）",
                 "note": "產生方式：依各階段摘要建立議題清單，再回頭對照逐字稿逐議題整理",
                 "text": text, "extra": [("各議題整理（已回頭對照逐字稿）", "")] + details,

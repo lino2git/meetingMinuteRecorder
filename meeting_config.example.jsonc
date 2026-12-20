@@ -42,6 +42,8 @@
                                 // 用 ollama 的話要先下載：ollama pull qwen2.5:7b
   "base_url": null,             // ollama 位址（預設 http://localhost:11434），或 openai 相容服務的位址
   "api_key_env": null,          // 存放 API key 的環境變數名稱；null=用各家官方名稱（ANTHROPIC_API_KEY / OPENAI_API_KEY）
+  "llm_timeout": 180,           // AI「連續」幾秒完全沒有任何回應，就放棄這次請求（秒）。AI 只要還在持續輸出就不會逾時；
+                                // 逾時只影響摘要，錄音不受影響。連續逾時 2 次，錄音中的摘要會先暫停，錄完用 retry 補跑
   "num_ctx": 8192,              // ollama 的上下文長度（影響能吃多長的逐字稿，也影響顯示卡記憶體用量）
   "llm_context": null,          // 告訴程式模型的上下文長度（token），用來判斷逐字稿能不能一次放入；null：ollama 取 num_ctx、雲端模型 100000
   "minutes_backend": null,      // 最終會議記錄改用另一個 backend，例如 "claude"；null=同上面的 backend

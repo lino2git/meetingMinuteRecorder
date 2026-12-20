@@ -132,6 +132,54 @@ def set_title(text: str) -> None:
             pass
 
 
+llm.log = print  # 讓 llm.py 的等待訊息也會避開錄音狀態列
+
+
+def set_thread_priority(level: int) -> None:
+    """Windows：調整「目前這條執行緒」的優先權（1=高於一般，-1=低於一般）。其他系統不處理。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentThread.restype = ctypes.c_void_p
+        k.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        k.SetThreadPriority(k.GetCurrentThread(), level)
+    except Exception:
+        pass
+
+
+def disable_quickedit():
+    """Windows：關閉主控台「快速編輯模式」。否則在視窗裡不小心點一下滑鼠，程式輸出就會被暫停，
+    任何要印字的執行緒都會卡住。回傳原本的設定，錄音結束後還原。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        k.GetStdHandle.restype = wintypes.HANDLE
+        h = k.GetStdHandle(-10)  # STDIN
+        mode = wintypes.DWORD()
+        if not k.GetConsoleMode(h, ctypes.byref(mode)):
+            return None
+        old = mode.value
+        k.SetConsoleMode(h, (old & ~0x0040) | 0x0080)  # 關閉 QUICK_EDIT，開啟 EXTENDED_FLAGS
+        return (h, old)
+    except Exception:
+        return None
+
+
+def restore_console(saved) -> None:
+    if not saved or os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleMode(saved[0], saved[1])
+    except Exception:
+        pass
+
+
 def output_lang(args) -> str:
     if args.output_lang != "auto":
         return args.output_lang
@@ -227,15 +275,19 @@ def effective_overlap(args) -> float:
     return max(0.0, min(float(args.overlap_sec), chunk_sec / 3))
 
 
-def recorder(out_wav, on_chunk, stop, chunk_sec, overlap_sec, mic, errors, status_extra):
-    """持續錄音寫入完整 wav；若 on_chunk 不是 None，每 chunk_sec 秒切一段（前面帶上前一段最後 overlap_sec 秒），
-    以 on_chunk(idx, pcm, start_sec) 交出去。on_chunk 只是把資料放進佇列，不會卡住錄音。"""
+def recorder(out_wav, on_chunk, stop, chunk_sec, overlap_sec, mic, errors, clock, stats):
+    """錄音執行緒。只做三件事：收音訊、寫入 wav、切段交給 on_chunk。
+    刻意「不碰」任何可能被外部卡住的東西（不呼叫 AI、不印狀態列），而且 on_chunk 出任何錯都會被吞掉，
+    所以不管 Whisper / Ollama / 螢幕輸出發生什麼事，錄音都不會停。"""
     import sounddevice as sd
     import soundfile as sf
 
-    audio_q: "queue.Queue" = queue.Queue()
+    set_thread_priority(1)  # 錄音執行緒優先權高於一般（Windows）
+    audio_q: "queue.Queue" = queue.Queue()  # 不設上限：處理再慢，音訊只會暫存在記憶體，不會掉
 
     def cb(indata, frames, time_info, status):
+        if status:  # 例如 input overflow：系統來不及取走音訊
+            stats["overflow"] += 1
         audio_q.put(indata.copy())
 
     ov = int(overlap_sec * SR)
@@ -247,25 +299,22 @@ def recorder(out_wav, on_chunk, stop, chunk_sec, overlap_sec, mic, errors, statu
         nonlocal buf, n, idx, prev_tail, pos
         new = np.concatenate(buf)[:, 0]
         pcm = np.concatenate([prev_tail, new]) if len(prev_tail) else new
-        on_chunk(idx, pcm, (pos - len(prev_tail)) / SR)
+        try:
+            on_chunk(idx, pcm, (pos - len(prev_tail)) / SR)
+        except Exception as e:  # 切段後的處理出任何問題，都不能讓錄音停下來
+            stats["chunk_errors"] += 1
+            stats["last_error"] = str(e)
         prev_tail = new[-ov:] if ov else new[:0]
         pos += len(new)
         buf, n, idx = [], 0, idx + 1
 
     try:
         with sf.SoundFile(out_wav, "w", samplerate=SR, channels=1, subtype="PCM_16") as f, \
-                sd.InputStream(samplerate=SR, channels=1, dtype="int16", device=mic, callback=cb):
-            print("🎙️  錄音中... 按 Ctrl+C 結束")
-            t0, last_tick, last_flush = time.time(), -1, time.time()
+                sd.InputStream(samplerate=SR, channels=1, dtype="int16", device=mic, callback=cb,
+                               latency="high"):  # high：緩衝大一點，系統忙的時候比較不會漏音
+            clock["t0"] = time.time()
+            last_flush = time.time()
             while not stop.is_set() or not audio_q.empty():
-                elapsed = int(time.time() - t0)
-                if elapsed != last_tick and not stop.is_set():
-                    last_tick = elapsed
-                    try:
-                        extra = status_extra() if status_extra else ""
-                    except Exception:
-                        extra = ""
-                    show_status(elapsed, extra)
                 try:
                     data = audio_q.get(timeout=0.5)
                 except queue.Empty:
@@ -290,20 +339,45 @@ def recorder(out_wav, on_chunk, stop, chunk_sec, overlap_sec, mic, errors, statu
 
 
 def run_recorder(out_wav, args, mic, on_chunk=None, status_extra=None):
+    """主執行緒負責顯示狀態列；錄音在另一條執行緒。就算螢幕輸出卡住，也只有主執行緒受影響，錄音照常。"""
     chunk_sec = max(10, int(args.chunk_min * 60))
     stop = threading.Event()
     errors: list = []
-    t = threading.Thread(target=recorder, args=(out_wav, on_chunk, stop, chunk_sec,
-                                                effective_overlap(args), mic, errors, status_extra))
+    clock: dict = {}
+    stats = {"overflow": 0, "chunk_errors": 0, "last_error": ""}
+    saved_console = disable_quickedit()
+    t = threading.Thread(target=recorder, name="recorder",
+                         args=(out_wav, on_chunk, stop, chunk_sec, effective_overlap(args), mic, errors, clock, stats))
     t.start()
+    announced, last_tick, seen_over, seen_err = False, -1, 0, 0
     try:
         while t.is_alive():
-            t.join(timeout=0.5)
+            t.join(timeout=0.25)
+            if "t0" not in clock:
+                continue
+            if not announced:
+                print("🎙️  錄音中... 按 Ctrl+C 結束")
+                announced = True
+            if stats["overflow"] > seen_over:
+                seen_over = stats["overflow"]
+                print(f"⚠️ 音訊緩衝溢位（累計 {seen_over} 次）：電腦太忙，可能漏掉極短的聲音")
+            if stats["chunk_errors"] > seen_err:
+                seen_err = stats["chunk_errors"]
+                print(f"⚠️ 區段處理出錯（錄音不受影響）：{stats['last_error']}")
+            elapsed = int(time.time() - clock["t0"])
+            if elapsed != last_tick:
+                last_tick = elapsed
+                try:
+                    extra = status_extra() if status_extra else ""
+                except Exception:
+                    extra = ""
+                show_status(elapsed, extra)
     except KeyboardInterrupt:
         print("\n⏹️  停止錄音...")
         stop.set()
     t.join()
     clear_status()
+    restore_console(saved_console)
     if errors:
         raise SystemExit(f"\n❌ 錄音失敗：{errors[0]}")
 
@@ -328,7 +402,7 @@ class LivePipeline:
         self.args, self.engine, self.prompts, self.an, self.out, self.store = args, engine, prompts, an, out, store
         self.asr_q: "queue.Queue" = queue.Queue()
         self.llm_q: "queue.Queue" = queue.Queue()
-        self.cancel = threading.Event()
+        self.cancel = an.cancel  # 與 Analyzer 共用：一旦取消，進行中的 AI 請求也會立刻放棄
         self.segments: list = []  # 已去除重疊重複的整合逐字稿
         self.t_asr = threading.Thread(target=self._asr_loop, name="asr")
         self.t_llm = threading.Thread(target=self._llm_loop, name="llm")
@@ -361,6 +435,7 @@ class LivePipeline:
         print_seg(item)
 
     def _asr_loop(self):
+        set_thread_priority(-1)  # 背景處理優先權低於一般，讓位給錄音（Windows）
         tail = ""
         live_txt = self.out / "live_transcript.txt"
         st = self.store
@@ -400,6 +475,7 @@ class LivePipeline:
             self.llm_q.put(None)
 
     def _llm_loop(self):
+        set_thread_priority(-1)
         while True:
             cid = self.llm_q.get()
             if cid is None:
@@ -428,6 +504,9 @@ class Analyzer:
         self.on = args.backend != "none"
         self.stages: list = []  # [(時段標籤, 內容, 是否成功)]
         self.notes_path = out / "live_notes.md"
+        self.cancel = threading.Event()  # 被 set 時，進行中的 AI 請求會立刻放棄
+        self._timeouts = 0               # 連續逾時次數
+        self.breaker_open = False        # 連續逾時 2 次後暫停錄音中的摘要，避免後面每一段都白等
 
     # ----- 錄音中：每段重點 -----
     def chunk_note(self, cid: int):
@@ -439,16 +518,30 @@ class Analyzer:
         if not kept:
             st.update(cid, summary_status="skipped")
             return
+        if self.breaker_open:
+            st.update(cid, summary_status="failed", summary_error="AI 連續逾時，已暫停錄音中的摘要")
+            return
         it = st.get(cid)
         label = f"{it['start_time']}–{it['end_time']}"
         st.update(cid, summary_status="running")
         try:
             note = llm.ask_llm(render(self.P["note"], prev=st.latest_summary_before(cid),
-                                      text=segments_to_text(kept)), self.args)
-        except Exception as e:  # 摘要失敗：標記 failed，之後 retry 只需重跑這一步
-            print(f"⚠️ 第 {cid} 段 AI 重點摘要失敗（可用 retry 補跑）：{e}")
-            st.update(cid, summary_status="failed", summary_error=str(e))
+                                      text=segments_to_text(kept)), self.args,
+                               cancel=self.cancel, label=f"第 {cid} 段重點摘要 {label}")
+        except llm.LLMCancelled:
+            st.update(cid, summary_status="cancelled")
             return
+        except Exception as e:  # 摘要失敗：標記 failed，之後 retry 只需重跑這一步；錄音完全不受影響
+            print(f"⚠️ 第 {cid} 段 AI 重點摘要失敗（錄音不受影響，可用 retry 補跑）：{e}")
+            st.update(cid, summary_status="failed", summary_error=str(e))
+            if isinstance(e, llm.LLMTimeout):
+                self._timeouts += 1
+                if self._timeouts >= 2 and not self.breaker_open:
+                    self.breaker_open = True
+                    print("⚠️ AI 連續 2 次逾時：錄音中的摘要先暫停（錄音與轉文字照常）。"
+                          "錄完後可用 retry 補跑。")
+            return
+        self._timeouts = 0
         st.save_summary(cid, note)
         st.update(cid, summary_status="completed", summary_error=None)
         print(f"💡 {label} 重點：\n{note}\n")
@@ -484,7 +577,8 @@ class Analyzer:
                 print(f"📌 階段性總結 {label}：沿用先前結果")
             else:
                 try:
-                    body, ok = llm.ask_llm(render(self.P["stage"], text=segments_to_text(chunk)), self.args), True
+                    body, ok = llm.ask_llm(render(self.P["stage"], text=segments_to_text(chunk)), self.args,
+                                           label=f"階段總結 {label}"), True
                 except Exception as e:
                     body, ok = f"(階段摘要失敗：{e})", False
                 print(f"\n📌 階段性總結 {label}\n{body}\n")
@@ -591,13 +685,40 @@ def finish(args, out: Path, segments, an: Analyzer, store=None):
     (out / "transcript.txt").write_text(transcript, encoding="utf-8")
     (out / "transcript.json").write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
     make_pdf(out / "transcript.pdf", f"{args.title} - 逐字稿", [("", transcript)])
-    make_all_minutes(args, out, segments, an, store)
-    print(f"\n🎉 完成：{out.resolve()}")
+    results = make_all_minutes(args, out, segments, an, store)
+    if results or args.backend == "none":
+        print(f"\n🎉 完成：{out.resolve()}")
+    else:
+        print(f"\n✅ 音檔與逐字稿已完成：{out.resolve()}")
+        print("⚠️ 但 AI 會議記錄沒有產生。處理好 AI 服務（例如啟動 Ollama）後，執行下面指令補產生"
+              "（不用重錄、不重跑 Whisper；命令列參數請與原本相同，例如 --config）：\n"
+              f"   python meeting.py retry --session \"{out}\" --retry-minutes")
+
+
+def preflight_llm(args) -> bool:
+    """開始前檢查 AI 服務。有問題時說明原因；互動模式下讓你選擇繼續（AI 步驟之後可用 retry 補跑）或結束。
+    回傳 False 代表使用者選擇結束。"""
+    problems = llm.check_backend(args)
+    if not problems:
+        return True
+    print("\n⚠️ AI 分析服務目前不能用：")
+    for msg in problems:
+        print(f"   - {msg}")
+    print("   錄音與轉文字不受影響；AI 摘要與會議記錄會失敗，之後可用 retry 補跑（不用重錄、不重跑 Whisper）。")
+    if args.non_interactive or not sys.stdin.isatty():
+        return True
+    try:
+        ans = input("   Enter=先繼續錄音，q=結束（先去處理再回來）：").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        return False
+    return ans != "q"
 
 
 # ======================= 各模式 =======================
 def mode_session(args, out: Path, live: bool):
     """live=True：1~7 全流程；live=False（batch）：錄音中不處理。"""
+    if not preflight_llm(args):
+        return
     prompts = load_prompts(output_lang(args), args.prompts)
     store = ChunkStore(out, effective_overlap(args), args.save_chunk_audio) if live else None
     an = Analyzer(args, out, prompts, store)
@@ -656,7 +777,9 @@ def report_chunk_status(store: ChunkStore, out: Path):
     total, asr_done, sum_done = store.counts()
     if not total:
         return
-    print(f"📊 錄音中處理狀態：共 {total} 段，轉文字完成 {asr_done}，摘要完成 {sum_done}")
+    skipped = sum(1 for i in store.items.values() if i["transcription_status"] == "cancelled")
+    note = f"，{skipped} 段因為停止後會重轉整場而略過" if skipped else ""
+    print(f"📊 錄音中處理狀態：共 {total} 段，轉文字完成 {asr_done}，摘要完成 {sum_done}{note}")
     asr_bad, sum_bad = store.needs_retry()
     if asr_bad or sum_bad:
         print(store.table())
@@ -666,6 +789,8 @@ def report_chunk_status(store: ChunkStore, out: Path):
 
 def mode_process(args, out: Path, src: Path):
     """對現成錄音檔做 6、7。"""
+    if not preflight_llm(args):
+        return
     prompts = load_prompts(output_lang(args), args.prompts)
     audio_path = out / f"audio{src.suffix}"
     shutil.copy(src, audio_path)
@@ -702,6 +827,8 @@ def mode_retry(args):
         if not args.retry_minutes:
             raise SystemExit(f"❌ {e}")
         store = None
+    if not preflight_llm(args):
+        return
     prompts = load_prompts(output_lang(args), args.prompts)
     an = Analyzer(args, session, prompts, store)
 
@@ -810,6 +937,8 @@ def build_parser():
                    help="ollama 位址，或 openai 相容服務位址（LM Studio、vLLM 等）")
     g.add_argument("--api-key-env", default=None, help="存放 API key 的環境變數名稱（預設用各家官方名稱）")
     g.add_argument("--num-ctx", type=int, default=8192, help="ollama 上下文長度")
+    g.add_argument("--llm-timeout", type=float, default=180,
+                   help="AI 連續幾秒完全沒有回應就放棄這次請求（預設 180）。只要 AI 還在持續輸出就不會逾時；錄音不受影響")
     g.add_argument("--llm-context", type=int, default=None,
                    help="告訴程式模型的上下文長度（token），用來決定逐字稿能不能一次放入；預設：ollama 取 num-ctx，雲端 100000")
     g.add_argument("--minutes-backend", default=None, choices=["ollama", "claude", "openai"],
