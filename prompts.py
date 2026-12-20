@@ -7,6 +7,11 @@
     note       錄音中，每 N 分鐘的「重點摘要」        可用變數：{prev} 前一段重點、{text} 本段逐字稿
     stage      整場轉完後，每個時段的階段性總結       可用變數：{text}
     minutes    把所有階段總結整合成正式會議記錄       可用變數：{text}
+    minutes_direct   版本1：整場逐字稿一次輸入產生會議記錄       {text}
+    condense         逐字稿太長時，把摘要壓縮用               {text}、{lines}
+    topics_extract   版本2：從各階段摘要找出議題清單           {text}、{max_topics}
+    topic_detail     版本2：回頭對照逐字稿，整理單一議題       {topic}、{text}
+    minutes_topics   版本2：把各議題整理成會議記錄             {text}、{other}
 
 換提示詞的三種方式：
     1. 直接改下面的 PROMPT_SETS["default"]
@@ -64,6 +69,71 @@ PROMPT_SETS = {
 各階段摘要：
 {text}
 """,
+            "minutes_direct": """你是專業的會議記錄員。以下是一場會議的完整逐字稿（語音辨識產生，可能有錯字，
+台語部分常被誤轉，請依上下文合理推測，不確定處標註「(待確認)」）。請整理成正式會議記錄（繁體中文），格式：
+# 會議記錄
+## 會議概述
+## 討論事項（依主題整理）
+## 決議事項
+## 待辦事項（負責人 / 期限；逐字稿未提及則寫「未指定」）
+## 待釐清事項
+
+規則：
+- 必須使用繁體中文，不得使用簡體字。
+- 不要編造逐字稿沒有的內容；「決議事項」與「待辦事項」只寫逐字稿明確提到的，沒有就寫「無」。
+
+完整逐字稿：
+{text}
+""",
+            "condense": """請把以下會議摘要壓縮成不超過 {lines} 行的重點，使用繁體中文。
+保留所有決議、待辦（負責人 / 期限）、數字、日期與人名；不要新增原文沒有的內容。
+
+{text}
+""",
+            "topics_extract": """你是專業的會議記錄員。以下是一場會議各時段的摘要（含時間標籤）。
+請找出這場會議的主要議題，最多 {max_topics} 個，依重要性由高到低排列。
+每個議題寫一行，欄位用「｜」分隔，只輸出這些行，不要任何其他說明文字：
+議題名稱｜重要性（高/中/低）｜關鍵字（3～6 個，用逗號分隔，要是逐字稿裡可能實際出現的詞）｜時間範圍（HH:MM:SS-HH:MM:SS，多段用分號分隔）
+
+格式示意（內容請依實際摘要填寫，不要照抄）：
+某某專案進度｜高｜進度, 延遲, 驗收｜00:10:00-00:25:00;01:05:00-01:15:00
+
+重要性判斷：有決議、待辦、數字、期限或爭議的議題為「高」，一般討論為「中」，閒聊或行政事務為「低」。
+
+各時段摘要：
+{text}
+""",
+            "topic_detail": """你是專業的會議記錄員。以下是會議中與「{topic}」相關的逐字稿片段
+（語音辨識產生，可能有錯字，台語部分常被誤轉，不確定處標註「(待確認)」；片段之間可能不連續）。
+請用繁體中文整理這個議題，不超過 12 行：
+1. 討論重點（保留逐字稿中出現的數字、日期、人名）
+2. 決議
+3. 待辦事項（負責人 / 期限；未提及寫「未指定」）
+4. 尚未解決的問題
+
+規則：只根據逐字稿；沒有明確提到的決議與待辦一律寫「無」，不要推測或編造。
+
+逐字稿片段：
+{text}
+""",
+            "minutes_topics": """你是專業的會議記錄員。以下是一場會議各重要議題的整理（每個議題都已回頭對照原始逐字稿）。
+請整合成正式會議記錄（繁體中文），格式：
+# 會議記錄
+## 會議概述
+## 討論事項（依議題）
+## 決議事項
+## 待辦事項（負責人 / 期限；未提及則寫「未指定」）
+## 待釐清事項
+
+規則：
+- 必須使用繁體中文，不得使用簡體字。
+- 不要編造整理內容裡沒有的資訊；「決議事項」與「待辦事項」只寫明確提到的，沒有就寫「無」。
+
+各議題整理：
+{text}
+
+其他次要議題（僅供參考）：{other}
+""",
         },
         "en": {
             "asr_hint": "The following is a transcript of a business meeting in English.",
@@ -102,6 +172,68 @@ Do not invent anything that is not in the material.
 
 Stage summaries:
 {text}
+""",
+            "minutes_direct": """You are a professional meeting note-taker. Below is the full transcript of a meeting
+(from speech recognition; it may contain errors, so infer from context and mark uncertain parts "(unverified)").
+Write formal meeting minutes in English, using this format:
+# Meeting Minutes
+## Overview
+## Discussion (organized by topic)
+## Decisions
+## Action Items (owner / due date; write "unassigned" if not mentioned)
+## Open Questions
+
+Do not invent anything that is not in the transcript.
+
+Full transcript:
+{text}
+""",
+            "condense": """Condense the following meeting notes into at most {lines} lines in English.
+Keep every decision, action item (owner / due date), number, date and name. Do not add anything not in the text.
+
+{text}
+""",
+            "topics_extract": """You are a professional meeting note-taker. Below are summaries of each part of a meeting (with time labels).
+List the main topics of the meeting, at most {max_topics}, most important first.
+One topic per line, fields separated by "|". Output only these lines, nothing else:
+Topic name | importance (high/medium/low) | keywords (3-6, comma separated, words likely to appear in the transcript) | time ranges (HH:MM:SS-HH:MM:SS, several separated by ";")
+
+Format illustration (fill in from the actual summaries; do not copy):
+Project X progress | high | progress, delay, acceptance | 00:10:00-00:25:00;01:05:00-01:15:00
+
+Importance: topics with decisions, action items, numbers, deadlines or disagreement are "high"; ordinary discussion is "medium"; small talk or admin is "low".
+
+Summaries:
+{text}
+""",
+            "topic_detail": """You are a professional meeting note-taker. Below are transcript excerpts related to "{topic}"
+(from speech recognition; it may contain errors, so mark uncertain parts "(unverified)"; excerpts may be non-contiguous).
+In English, at most 12 lines:
+1. Key points (keep numbers, dates and names that appear)
+2. Decisions
+3. Action items (owner / due date; "unassigned" if not mentioned)
+4. Open questions
+
+Rules: use only the transcript; write "none" for decisions and action items that are not explicitly stated. Do not guess or invent.
+
+Excerpts:
+{text}
+""",
+            "minutes_topics": """You are a professional meeting note-taker. Below are write-ups of each important topic of a meeting
+(each already checked against the original transcript). Combine them into formal meeting minutes in English:
+# Meeting Minutes
+## Overview
+## Discussion (by topic)
+## Decisions
+## Action Items (owner / due date; "unassigned" if not mentioned)
+## Open Questions
+
+Do not invent anything that is not in the material; write "none" for decisions and action items that are not explicitly stated.
+
+Topic write-ups:
+{text}
+
+Other minor topics (for reference): {other}
 """,
         },
     },

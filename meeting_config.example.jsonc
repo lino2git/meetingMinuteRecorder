@@ -30,7 +30,9 @@
   "asr_prompt": null,           // 自訂辨識引導文字；null=使用提示詞檔裡的 asr_hint
 
   // ───────── 處理節奏 ─────────
-  "chunk_min": 5,               // 錄音中每幾分鐘轉一次文字（live 模式）；越小越即時，但 GPU 負擔越頻繁
+  "chunk_min": 5,               // 錄音中每幾分鐘切一段、轉一次文字（live 模式）；越小越即時，但 GPU 負擔越頻繁
+  "overlap_sec": 2,             // 相鄰兩段重疊幾秒（避免剛好在切點說話被截斷；整合逐字稿時會自動去重）；0=不重疊
+  "save_chunk_audio": true,     // 是否另外存每段音檔到 chunks/ 資料夾（方便只補跑某一段；完整錄音 audio.wav 一定會存）
   "chunk_notes": true,          // 錄音中每段轉完後，是否立刻請 AI 做重點摘要
   "stage_minutes": 10,          // 整場轉完後，每幾分鐘做一次階段性總結
 
@@ -41,7 +43,10 @@
   "base_url": null,             // ollama 位址（預設 http://localhost:11434），或 openai 相容服務的位址
   "api_key_env": null,          // 存放 API key 的環境變數名稱；null=用各家官方名稱（ANTHROPIC_API_KEY / OPENAI_API_KEY）
   "num_ctx": 8192,              // ollama 的上下文長度（影響能吃多長的逐字稿，也影響顯示卡記憶體用量）
+  "llm_context": null,          // 告訴程式模型的上下文長度（token），用來判斷逐字稿能不能一次放入；null：ollama 取 num_ctx、雲端模型 100000
   "minutes_backend": null,      // 最終會議記錄改用另一個 backend，例如 "claude"；null=同上面的 backend
   "minutes_model": null,        // 最終會議記錄用的模型（搭配 minutes_backend 才有效）
+  "minutes_versions": "both",   // 會議記錄版本：both=兩份都產生 / full=只要逐字稿版 / topics=只要議題回查版
+  "max_topics": 8,              // 議題回查版最多整理幾個議題（越多越完整，但 AI 呼叫次數越多、越久）
   "output_lang": "auto"         // 摘要與會議記錄的語言：auto（language 為 en 用英文，其餘用繁中）/ zh / en
 }

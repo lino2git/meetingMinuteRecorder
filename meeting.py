@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """
-可設定的會議小幫手（主程式）。需與同一資料夾的兩個檔案放在一起：
+可設定的會議小幫手（主程式）。需與同一資料夾的這些檔案放在一起：
     asr.py       語音辨識引擎（Whisper 或其他模型，可抽換）
     prompts.py   所有給 AI 的提示詞（可抽換、可用 JSON 覆蓋）
+    llm.py       LLM 呼叫（ollama / claude / openai）
+    chunks.py    錄音區段的狀態紀錄（chunks.json）與重疊去重
+    minutes.py   會議記錄產生（逐字稿版 + 議題回查版）
+    common.py    共用小工具
 
 live 模式的流程：
     1 選擇麥克風
-    2 開始錄音
-    3 每 N 分鐘轉文字，交給 AI 產生「目前重點摘要」（轉文字與 AI 都在背景執行緒，錄音不會中斷）
+    2 開始錄音（畫面底部持續顯示錄音時間與處理進度）
+    3 每 N 分鐘切一段（前後各保留 --overlap-sec 秒重疊）→ 轉文字 → AI 重點摘要
+      （都在背景執行緒，錄音不會中斷；每段的狀態寫在 chunks.json）
     4 停止錄音（Ctrl+C）
-    5 儲存原始音檔（audio.wav，錄音時就持續寫入，當機也不會全部遺失）
+    5 儲存原始音檔（audio.wav，錄音時就持續寫入）
     6 把整場錄音重新轉成文字稿
-    7 文字稿 -> 階段性總結 -> 會議記錄（md + PDF）
+    7 產生兩份會議記錄：逐字稿版、議題回查版
 
 模式（第一個參數）：
     devices   列出麥克風
@@ -19,17 +24,26 @@ live 模式的流程：
     live      上面 1~7 步完整流程
     batch     錄音中完全不處理，停止後才做 6、7（電腦比較弱時用）
     process   對現成錄音檔（--audio）做 6、7
+    retry     補跑失敗的步驟（--session 指定某場會議的資料夾）：
+              只重跑失敗的 AI 摘要；從沒成功轉出文字的區段才會重跑 Whisper；
+              加 --retry-minutes 可只重新產生會議記錄（不重跑 Whisper）
 
 範例：
     python meeting.py devices
-    python meeting.py live --config meeting_config.json
-    python meeting.py live --chunk-min 5 --backend ollama --llm-model qwen2.5:7b
-    python meeting.py live --asr-model small --final-asr-model large-v3   # 錄音中用快的模型，最後用準的
-    python meeting.py live --asr hf-whisper --asr-model 某個/台語微調模型
+    python meeting.py live --config meeting_config.jsonc
+    python meeting.py live --chunk-min 5 --overlap-sec 2 --backend ollama --llm-model qwen2.5:7b
+    python meeting.py live --asr-model small --final-asr-model large-v3
     python meeting.py live --no-final-pass          # 不重轉整場，直接用錄音中轉出的文字
-    python meeting.py live --prompts my_prompts.json
+    python meeting.py live --minutes-versions topics
     python meeting.py process --audio 會議.m4a --backend claude
+    python meeting.py retry --session meetings/20261218_1530
+    python meeting.py retry --session meetings/20261218_1530 --retry-minutes
     # 命令列參數會覆蓋設定檔
+
+輸出（每場會議一個資料夾）：
+    audio.wav  chunks.json  chunks/  live_transcript.txt  live_notes.md
+    transcript.txt/.json/.pdf  stages.md/.json
+    minutes_transcript.md/.pdf  minutes_topics.md/.pdf  topics.md
 
 安裝：
     pip install faster-whisper sounddevice soundfile reportlab requests numpy
@@ -39,6 +53,7 @@ live 模式的流程：
 需要 Python 3.9+。
 """
 import argparse
+import builtins
 import datetime
 import json
 import os
@@ -47,21 +62,18 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 import numpy as np
 
 import asr  # 語音辨識（import 時會處理 Windows 的 CUDA DLL 路徑）
+import llm
+import minutes
+from chunks import ChunkStore, merge_overlap, rebuild_merged
+from common import SR, chunk_by_time, fmt_time, segments_to_text
 from prompts import load_prompts, render
-
-SR = asr.SR
-
-DEFAULT_MODELS = {
-    "ollama": "qwen2.5:3b",
-    "claude": "claude-sonnet-5-5",
-    "openai": "gpt-4o-mini",  # 請改成你帳號可用的模型
-}
 
 # 舊版設定檔的欄位名稱 -> 新名稱
 LEGACY_KEYS = {"whisper_model": "asr_model", "whisper_prompt": "asr_prompt"}
@@ -71,37 +83,63 @@ class Cancelled(Exception):
     """用來中止背景轉文字。"""
 
 
+# ======================= 主控台輸出（底部常駐狀態列） =======================
+_print_lock = threading.RLock()
+_status_len = 0  # 目前狀態列佔用的顯示寬度；0 表示沒有狀態列
+
+
+def _width(s: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def print(*args, **kwargs):  # noqa: A001  取代內建 print：先擦掉狀態列，輸出訊息後，下一秒狀態列會自動重畫
+    global _status_len
+    with _print_lock:
+        if _status_len:
+            sys.stdout.write("\r" + " " * _status_len + "\r")
+            _status_len = 0
+        builtins.print(*args, **kwargs)
+
+
+def show_status(elapsed: int, extra: str = "") -> None:
+    """每秒更新一次：畫面底部顯示錄音時間（Windows 標題列同步顯示）。"""
+    global _status_len
+    label = fmt_time(elapsed)
+    set_title(f"錄音中 {label}")
+    line = f"● 錄音中 {label}{extra}  (Ctrl+C 結束)"
+    w = _width(line)
+    with _print_lock:
+        builtins.print("\r" + line + " " * max(0, _status_len - w), end="", flush=True)
+        _status_len = w
+
+
+def clear_status() -> None:
+    global _status_len
+    with _print_lock:
+        if _status_len:
+            sys.stdout.write("\r" + " " * _status_len + "\r")
+            sys.stdout.flush()
+            _status_len = 0
+
+
+def set_title(text: str) -> None:
+    """Windows：把已錄音時間顯示在視窗標題列。"""
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW(text)
+        except Exception:
+            pass
+
+
 def output_lang(args) -> str:
     if args.output_lang != "auto":
         return args.output_lang
     return "en" if args.language == "en" else "zh"
 
 
-# ======================= 小工具 =======================
-def fmt_time(sec: float) -> str:
-    sec = int(sec)
-    return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
-
-
-def segments_to_text(segments) -> str:
-    return "\n".join(f"[{fmt_time(s['start'])}] {s['text']}" for s in segments)
-
-
 def print_seg(item) -> None:
     print(f"[{fmt_time(item['start'])}] {item['text']}")
-
-
-def chunk_by_time(segments, seconds: float):
-    chunks, current = [], []
-    start = segments[0]["start"] if segments else 0
-    for s in segments:
-        if s["start"] - start >= seconds and current:
-            chunks.append(current)
-            current, start = [], s["start"]
-        current.append(s)
-    if current:
-        chunks.append(current)
-    return chunks
 
 
 # ======================= ASR 設定 =======================
@@ -178,35 +216,20 @@ def check_mic(mic, seconds: float = 1.5) -> None:
         raise SystemExit(f"❌ 無法開啟麥克風：{e}\n   可用 `python meeting.py devices` 查看裝置，並用 --mic 指定。")
     peak = int(np.abs(rec).max())
     db = 20 * np.log10(max(peak, 1) / 32768)
-    print(f"🔈 麥克風測試：音量峰值 {db:.0f} dBFS", end="")
-    if peak < 100:
-        print("  ⚠️ 幾乎沒有聲音，請確認是否選對裝置、有沒有靜音。")
-    else:
-        print("  ✅")
+    line = f"🔈 麥克風測試：音量峰值 {db:.0f} dBFS" + ("  ⚠️ 幾乎沒有聲音，請確認是否選對裝置、有沒有靜音。" if peak < 100 else "  ✅")
+    print(line)
 
 
 # ======================= 2/4. 錄音 =======================
-def set_title(text: str) -> None:
-    """Windows：把已錄音時間顯示在視窗標題列（不會干擾輸出的文字）。"""
-    if os.name == "nt":
-        try:
-            import ctypes
-            ctypes.windll.kernel32.SetConsoleTitleW(text)
-        except Exception:
-            pass
+def effective_overlap(args) -> float:
+    """重疊秒數；不超過區段長度的 1/3。"""
+    chunk_sec = max(10, int(args.chunk_min * 60))
+    return max(0.0, min(float(args.overlap_sec), chunk_sec / 3))
 
 
-def show_status(elapsed: int, live: bool) -> None:
-    label = fmt_time(elapsed)
-    set_title(f"錄音中 {label}")
-    if not live:  # record / batch：同一行即時更新
-        print(f"\r● 錄音中 {label}  (Ctrl+C 結束)", end="", flush=True)
-    elif elapsed and elapsed % 60 == 0:  # live：輸出較多，每分鐘印一行就好
-        print(f"● 已錄音 {label}")
-
-
-def recorder(out_wav, on_chunk, stop, chunk_sec, mic, errors):
-    """持續錄音寫入完整 wav；若 on_chunk 不是 None，每 chunk_sec 秒把一段音訊交給它（只是放進佇列，不會卡住錄音）。"""
+def recorder(out_wav, on_chunk, stop, chunk_sec, overlap_sec, mic, errors, status_extra):
+    """持續錄音寫入完整 wav；若 on_chunk 不是 None，每 chunk_sec 秒切一段（前面帶上前一段最後 overlap_sec 秒），
+    以 on_chunk(idx, pcm, start_sec) 交出去。on_chunk 只是把資料放進佇列，不會卡住錄音。"""
     import sounddevice as sd
     import soundfile as sf
 
@@ -215,7 +238,20 @@ def recorder(out_wav, on_chunk, stop, chunk_sec, mic, errors):
     def cb(indata, frames, time_info, status):
         audio_q.put(indata.copy())
 
+    ov = int(overlap_sec * SR)
     buf, n, idx, target = [], 0, 0, SR * chunk_sec
+    prev_tail = np.zeros(0, dtype=np.int16)
+    pos = 0  # 目前這段「新音訊」之前已經錄了幾個樣本
+
+    def emit():
+        nonlocal buf, n, idx, prev_tail, pos
+        new = np.concatenate(buf)[:, 0]
+        pcm = np.concatenate([prev_tail, new]) if len(prev_tail) else new
+        on_chunk(idx, pcm, (pos - len(prev_tail)) / SR)
+        prev_tail = new[-ov:] if ov else new[:0]
+        pos += len(new)
+        buf, n, idx = [], 0, idx + 1
+
     try:
         with sf.SoundFile(out_wav, "w", samplerate=SR, channels=1, subtype="PCM_16") as f, \
                 sd.InputStream(samplerate=SR, channels=1, dtype="int16", device=mic, callback=cb):
@@ -225,7 +261,11 @@ def recorder(out_wav, on_chunk, stop, chunk_sec, mic, errors):
                 elapsed = int(time.time() - t0)
                 if elapsed != last_tick and not stop.is_set():
                     last_tick = elapsed
-                    show_status(elapsed, live=on_chunk is not None)
+                    try:
+                        extra = status_extra() if status_extra else ""
+                    except Exception:
+                        extra = ""
+                    show_status(elapsed, extra)
                 try:
                     data = audio_q.get(timeout=0.5)
                 except queue.Empty:
@@ -242,19 +282,19 @@ def recorder(out_wav, on_chunk, stop, chunk_sec, mic, errors):
                 buf.append(data)
                 n += len(data)
                 if n >= target:
-                    on_chunk(idx, np.concatenate(buf)[:, 0])
-                    buf, n, idx = [], 0, idx + 1
+                    emit()
             if on_chunk is not None and n > SR * 3:  # 尾段超過 3 秒才處理
-                on_chunk(idx, np.concatenate(buf)[:, 0])
+                emit()
     except Exception as e:
         errors.append(e)
 
 
-def run_recorder(out_wav, args, mic, on_chunk=None):
+def run_recorder(out_wav, args, mic, on_chunk=None, status_extra=None):
     chunk_sec = max(10, int(args.chunk_min * 60))
     stop = threading.Event()
     errors: list = []
-    t = threading.Thread(target=recorder, args=(out_wav, on_chunk, stop, chunk_sec, mic, errors))
+    t = threading.Thread(target=recorder, args=(out_wav, on_chunk, stop, chunk_sec,
+                                                effective_overlap(args), mic, errors, status_extra))
     t.start()
     try:
         while t.is_alive():
@@ -263,6 +303,7 @@ def run_recorder(out_wav, args, mic, on_chunk=None):
         print("\n⏹️  停止錄音...")
         stop.set()
     t.join()
+    clear_status()
     if errors:
         raise SystemExit(f"\n❌ 錄音失敗：{errors[0]}")
 
@@ -281,15 +322,14 @@ def report_saved_audio(path: Path) -> bool:
 # ======================= 3. 錄音中的背景處理 =======================
 class LivePipeline:
     """錄音執行緒只把音訊放進佇列；轉文字、AI 摘要各在自己的執行緒，彼此不會互相等待，更不會卡住錄音。
-    任何一段處理失敗都只會印出警告，錄音照常進行。"""
+    任何一段處理失敗，都只會把該段標成 failed 並印出警告，錄音照常進行；之後可用 retry 補跑。"""
 
-    def __init__(self, args, engine, prompts, an: "Analyzer", out: Path):
-        self.args, self.engine, self.prompts, self.an, self.out = args, engine, prompts, an, out
-        self.sec = max(10, int(args.chunk_min * 60))
+    def __init__(self, args, engine, prompts, an: "Analyzer", out: Path, store: ChunkStore):
+        self.args, self.engine, self.prompts, self.an, self.out, self.store = args, engine, prompts, an, out, store
         self.asr_q: "queue.Queue" = queue.Queue()
         self.llm_q: "queue.Queue" = queue.Queue()
         self.cancel = threading.Event()
-        self.segments: list = []
+        self.segments: list = []  # 已去除重疊重複的整合逐字稿
         self.t_asr = threading.Thread(target=self._asr_loop, name="asr")
         self.t_llm = threading.Thread(target=self._llm_loop, name="llm")
 
@@ -297,8 +337,15 @@ class LivePipeline:
         self.t_asr.start()
         self.t_llm.start()
 
-    def feed(self, idx: int, pcm) -> None:
-        self.asr_q.put((idx, pcm))
+    def feed(self, idx: int, pcm, start_sec: float) -> None:
+        self.store.register(idx, start_sec, pcm)  # 先登記（含區段音檔），之後才進佇列
+        self.asr_q.put((idx + 1, pcm, start_sec))
+
+    def status(self) -> str:
+        total, asr_done, sum_done = self.store.counts()
+        if not total:
+            return ""
+        return f"  (段落 {total} · 轉文字 {asr_done} · 摘要 {sum_done})"
 
     def close(self, cancel: bool = False) -> None:
         """錄音結束後呼叫。cancel=True：放棄還沒處理的段落（因為接著要重轉整場）。"""
@@ -316,142 +363,149 @@ class LivePipeline:
     def _asr_loop(self):
         tail = ""
         live_txt = self.out / "live_transcript.txt"
+        st = self.store
         try:
             while True:
                 item = self.asr_q.get()
                 if item is None:
                     break
+                cid, pcm, start = item
                 if self.cancel.is_set():
+                    st.update(cid, transcription_status="cancelled", summary_status="cancelled")
                     continue
-                idx, pcm = item
-                offset, length = idx * self.sec, len(pcm) / SR
+                st.update(cid, transcription_status="running")
                 try:
                     audio = pcm.astype(np.float32) / 32768.0
-                    new = self.engine.transcribe(audio, offset, asr_prompt(self.args, self.prompts, tail),
+                    new = self.engine.transcribe(audio, start, asr_prompt(self.args, self.prompts, tail),
                                                  on_segment=self._on_seg)
                 except Cancelled:
+                    st.update(cid, transcription_status="cancelled", summary_status="cancelled")
                     continue
                 except Exception as e:
-                    print(f"⚠️ 第 {idx + 1} 段轉文字失敗（錄音不受影響）：{e}")
+                    print(f"⚠️ 第 {cid} 段轉文字失敗（錄音不受影響，之後可用 retry 補跑）：{e}")
+                    st.update(cid, transcription_status="failed", transcription_error=str(e))
                     continue
-                if not new:
-                    continue
-                self.segments += new
                 tail = "".join(s["text"] for s in new)[-100:]  # 前一段結尾，當作下一段的上下文提示
-                with live_txt.open("a", encoding="utf-8") as f:
-                    f.write(segments_to_text(new) + "\n")
-                self.llm_q.put((f"{fmt_time(offset)}–{fmt_time(offset + length)}", segments_to_text(new)))
+                ov_start, ov_end = chunk_overlap(st, cid)
+                kept, self.segments = merge_overlap(self.segments, new, ov_start, ov_end)
+                st.save_segments(cid, new, kept)
+                st.update(cid, transcription_status="completed", transcription_error=None)
+                if kept:
+                    with live_txt.open("a", encoding="utf-8") as f:
+                        f.write(segments_to_text(kept) + "\n")
+                    self.llm_q.put(cid)
+                else:
+                    st.update(cid, summary_status="skipped")
         finally:
             self.llm_q.put(None)
 
     def _llm_loop(self):
         while True:
-            item = self.llm_q.get()
-            if item is None:
+            cid = self.llm_q.get()
+            if cid is None:
                 break
             if self.cancel.is_set():
+                self.store.update(cid, summary_status="cancelled")
                 continue
-            label, text = item
             try:
-                self.an.chunk_note(label, text)
+                self.an.chunk_note(cid)
             except Exception as e:
-                print(f"⚠️ AI 重點摘要失敗（錄音不受影響）：{e}")
+                print(f"⚠️ 第 {cid} 段 AI 重點摘要失敗（錄音不受影響）：{e}")
+                self.store.update(cid, summary_status="failed", summary_error=str(e))
 
 
-# ======================= LLM =======================
-def ask_llm(prompt: str, args) -> str:
-    b = args.backend
-    model = args.llm_model or DEFAULT_MODELS[b]
-    key = os.environ.get(args.api_key_env) if args.api_key_env else None
-
-    if b == "ollama":
-        import requests
-        base = (args.base_url or "http://localhost:11434").rstrip("/")
-        r = requests.post(
-            f"{base}/api/generate",
-            json={"model": model, "prompt": prompt, "stream": False,
-                  "options": {"num_ctx": args.num_ctx}},
-            timeout=1800,
-        )
-        if r.status_code != 200:
-            raise RuntimeError(f"Ollama 回應 {r.status_code}：{r.text[:500]}")
-        return r.json()["response"].strip()
-    if b == "claude":
-        import anthropic
-        client = anthropic.Anthropic(api_key=key)  # key 為 None 時讀取 ANTHROPIC_API_KEY
-        msg = client.messages.create(model=model, max_tokens=3000,
-                                     messages=[{"role": "user", "content": prompt}])
-        return msg.content[0].text.strip()
-    if b == "openai":
-        from openai import OpenAI
-        client = OpenAI(api_key=key, base_url=args.base_url)  # None 時讀取 OPENAI_API_KEY
-        r = client.chat.completions.create(model=model,
-                                           messages=[{"role": "user", "content": prompt}])
-        return r.choices[0].message.content.strip()
-    raise ValueError(f"未知的 backend：{b}")
+def chunk_overlap(store: ChunkStore, cid: int):
+    from chunks import chunk_overlap_zone
+    return chunk_overlap_zone(store, cid)
 
 
+# ======================= 分析（錄音中摘要 / 階段性總結） =======================
 class Analyzer:
-    """負責錄音中的重點摘要、整場的階段性總結、最終會議記錄。backend=none 時全部略過。"""
+    """負責錄音中每段的重點摘要、整場的階段性總結。backend=none 時全部略過。"""
 
-    def __init__(self, args, out: Path, prompts: dict):
-        self.args, self.out, self.P = args, out, prompts
+    def __init__(self, args, out: Path, prompts: dict, store: ChunkStore = None):
+        self.args, self.out, self.P, self.store = args, out, prompts, store
         self.on = args.backend != "none"
-        self.prev_note = "-"
-        self.stages: list = []      # [(時段標籤, 內容)]
-        self._stage_ok: list = []   # 與 stages 對應；失敗的時段不放進最終會議記錄
+        self.stages: list = []  # [(時段標籤, 內容, 是否成功)]
         self.notes_path = out / "live_notes.md"
 
-    def _append(self, path: Path, text: str):
-        with path.open("a", encoding="utf-8") as f:
-            f.write(text)
-
-    def chunk_note(self, label: str, text: str):
-        """錄音中：這一段的重點摘要。"""
+    # ----- 錄音中：每段重點 -----
+    def chunk_note(self, cid: int):
+        st = self.store
         if not (self.on and self.args.chunk_notes):
+            st.update(cid, summary_status="skipped")
             return
+        _, kept = st.load_segments(cid)
+        if not kept:
+            st.update(cid, summary_status="skipped")
+            return
+        it = st.get(cid)
+        label = f"{it['start_time']}–{it['end_time']}"
+        st.update(cid, summary_status="running")
         try:
-            note = ask_llm(render(self.P["note"], prev=self.prev_note, text=text), self.args)
-        except Exception as e:  # 分析失敗不要影響其他流程
-            note = f"(分析失敗：{e})"
-        else:
-            self.prev_note = note
+            note = llm.ask_llm(render(self.P["note"], prev=st.latest_summary_before(cid),
+                                      text=segments_to_text(kept)), self.args)
+        except Exception as e:  # 摘要失敗：標記 failed，之後 retry 只需重跑這一步
+            print(f"⚠️ 第 {cid} 段 AI 重點摘要失敗（可用 retry 補跑）：{e}")
+            st.update(cid, summary_status="failed", summary_error=str(e))
+            return
+        st.save_summary(cid, note)
+        st.update(cid, summary_status="completed", summary_error=None)
         print(f"💡 {label} 重點：\n{note}\n")
-        self._append(self.notes_path, f"### {label}\n{note}\n\n")
+        with self.notes_path.open("a", encoding="utf-8") as f:
+            f.write(f"### {label}\n{note}\n\n")
 
-    def summarize_stages(self, segments):
-        """整場文字稿 -> 每 stage_minutes 分鐘一個階段性總結。"""
+    def write_notes_file(self):
+        """依序重寫 live_notes.md（失敗的段落會註記）。"""
+        if not self.store or not self.store.items:
+            return
+        parts = []
+        for cid in self.store.ids():
+            it = self.store.get(cid)
+            s = self.store.load_summary(cid)
+            label = f"{it['start_time']}–{it['end_time']}"
+            if s:
+                parts.append(f"### {label}\n{s}\n")
+            elif it["summary_status"] in ("failed", "pending", "running"):
+                parts.append(f"### {label}\n（摘要尚未完成：{it['summary_status']}，可用 retry 補跑）\n")
+        self.notes_path.write_text("\n".join(parts), encoding="utf-8")
+
+    # ----- 整場轉完後：階段性總結 -----
+    def summarize_stages(self, segments, cached=None):
+        """每 stage_minutes 分鐘一個階段性總結。cached：之前的結果，成功的時段不重跑（retry 用）。"""
+        self.stages = []
         if not self.on:
             return
+        cache = {l: b for l, b, ok in (cached or []) if ok}
         for chunk in chunk_by_time(segments, self.args.stage_minutes * 60):
             label = f"{fmt_time(chunk[0]['start'])} - {fmt_time(chunk[-1]['end'])}"
-            ok = True
-            try:
-                body = ask_llm(render(self.P["stage"], text=segments_to_text(chunk)), self.args)
-            except Exception as e:
-                body, ok = f"(階段摘要失敗：{e})", False
-            self.stages.append((label, body))
-            self._stage_ok.append(ok)
-            print(f"\n📌 階段性總結 {label}\n{body}\n")
-            self._append(self.out / "stages.md", f"## 階段性總結 {label}\n{body}\n\n")
+            if label in cache:
+                body, ok = cache[label], True
+                print(f"📌 階段性總結 {label}：沿用先前結果")
+            else:
+                try:
+                    body, ok = llm.ask_llm(render(self.P["stage"], text=segments_to_text(chunk)), self.args), True
+                except Exception as e:
+                    body, ok = f"(階段摘要失敗：{e})", False
+                print(f"\n📌 階段性總結 {label}\n{body}\n")
+            self.stages.append((label, body, ok))
+        self.save_stages()
 
-    def final_minutes(self):
-        good = [s for s, ok in zip(self.stages, self._stage_ok) if ok]
-        if not self.on or not good:
-            return None
-        print("📋 產生最終會議記錄...")
-        combined = "\n\n".join(f"### {l}\n{b}" for l, b in good)
-        margs = self.args
-        if self.args.minutes_backend:  # 最終會議記錄改用另一個 backend / 模型
-            margs = argparse.Namespace(**vars(self.args))
-            margs.backend = self.args.minutes_backend
-            margs.llm_model = self.args.minutes_model
-            margs.base_url = None
-        try:
-            return ask_llm(render(self.P["minutes"], text=combined), margs)
-        except Exception as e:
-            print(f"⚠️ 會議記錄產生失敗：{e}")
-            return None
+    def stage_pairs(self):
+        return [(l, b) for l, b, ok in self.stages if ok]
+
+    def save_stages(self):
+        (self.out / "stages.json").write_text(
+            json.dumps([{"label": l, "body": b, "ok": ok} for l, b, ok in self.stages], ensure_ascii=False, indent=1),
+            encoding="utf-8")
+        (self.out / "stages.md").write_text(
+            "".join(f"## 階段性總結 {l}\n{b}\n\n" for l, b, _ in self.stages), encoding="utf-8")
+
+    def load_stages(self):
+        p = self.out / "stages.json"
+        if not p.is_file():
+            return []
+        return [(d["label"], d["body"], d["ok"]) for d in json.loads(p.read_text(encoding="utf-8"))]
 
 
 # ======================= PDF =======================
@@ -499,7 +553,7 @@ def transcribe_final(args, prompts, audio_path: Path, live_engine, live_segments
         engine = asr.load_engine(opts)
 
     print("📝 整場錄音轉文字中（長錄音需要幾分鐘）...")
-    t0, segs = time.time(), []
+    t0, segs, duration = time.time(), [], 0.0
     try:
         audio = asr.load_audio(audio_path)
         duration = len(audio) / SR
@@ -515,17 +569,29 @@ def transcribe_final(args, prompts, audio_path: Path, live_engine, live_segments
     return segs
 
 
-def finish(args, out: Path, segments, an: Analyzer):
-    """7. 文字稿 -> 階段性總結 -> 會議記錄，並寫出所有檔案。"""
+def make_all_minutes(args, out: Path, segments, an: Analyzer, store, cached_stages=None):
+    """階段性總結 → 兩份會議記錄（逐字稿版、議題回查版）。"""
+    an.summarize_stages(segments, cached=cached_stages)
+    notes = store.notes() if store else []
+    results = minutes.generate(args, an.P, segments, an.stage_pairs(), notes, log=print)
+    if not results:
+        print("⚠️ 沒有產生任何會議記錄。若是 AI 出錯，可用 retry --retry-minutes 重試（不會重跑 Whisper）。")
+    for r in results:
+        (out / f"{r['stem']}.md").write_text(f"> {r['note']}\n\n{r['text']}\n", encoding="utf-8")
+        sections = [("產生方式", r["note"]), ("", r["text"])] + r["extra"]
+        make_pdf(out / f"{r['stem']}.pdf", f"{args.title} - {r['label']}", sections)
+        for name, content in r["files"].items():
+            (out / name).write_text(content, encoding="utf-8")
+    return results
+
+
+def finish(args, out: Path, segments, an: Analyzer, store=None):
+    """7. 寫出逐字稿，並產生會議記錄。"""
     transcript = segments_to_text(segments)
     (out / "transcript.txt").write_text(transcript, encoding="utf-8")
+    (out / "transcript.json").write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
     make_pdf(out / "transcript.pdf", f"{args.title} - 逐字稿", [("", transcript)])
-    an.summarize_stages(segments)
-    minutes = an.final_minutes()
-    if minutes:
-        (out / "minutes.md").write_text(minutes, encoding="utf-8")
-        sections = [("階段性摘要", "")] + an.stages + [("會議記錄", minutes)]
-        make_pdf(out / "minutes.pdf", f"{args.title} - 會議記錄", sections)
+    make_all_minutes(args, out, segments, an, store)
     print(f"\n🎉 完成：{out.resolve()}")
 
 
@@ -533,7 +599,8 @@ def finish(args, out: Path, segments, an: Analyzer):
 def mode_session(args, out: Path, live: bool):
     """live=True：1~7 全流程；live=False（batch）：錄音中不處理。"""
     prompts = load_prompts(output_lang(args), args.prompts)
-    an = Analyzer(args, out, prompts)
+    store = ChunkStore(out, effective_overlap(args), args.save_chunk_audio) if live else None
+    an = Analyzer(args, out, prompts, store)
     audio_path = out / "audio.wav"
 
     mic = choose_mic(args)                                   # 1. 選擇麥克風
@@ -542,7 +609,7 @@ def mode_session(args, out: Path, live: bool):
     engine, pipe = None, None
     if live:
         engine = asr.load_engine(asr_options(args))          # 先載入模型，錄音開始後才不會延遲
-        pipe = LivePipeline(args, engine, prompts, an, out)
+        pipe = LivePipeline(args, engine, prompts, an, out, store)
         pipe.start()
 
     if not args.non_interactive and sys.stdin.isatty():
@@ -553,7 +620,8 @@ def mode_session(args, out: Path, live: bool):
                 pipe.close(cancel=True)
             return
     try:
-        run_recorder(audio_path, args, mic, pipe.feed if pipe else None)   # 2~4. 錄音 / 背景處理 / 停止
+        run_recorder(audio_path, args, mic, pipe.feed if pipe else None,
+                     pipe.status if pipe else None)          # 2~4. 錄音 / 背景處理 / 停止
     except SystemExit:
         if pipe:
             pipe.close(cancel=True)
@@ -570,16 +638,30 @@ def mode_session(args, out: Path, live: bool):
         print("⏳ 等待錄音中的背景處理收尾...")
         pipe.close(cancel=args.final_pass)  # 之後要重轉整場，就不必等還沒處理完的段落
         live_segments = pipe.segments
+        an.write_notes_file()
+        report_chunk_status(store, out)
 
     try:
         segments = transcribe_final(args, prompts, audio_path, engine, live_segments)   # 6
         if not segments:
             print("⚠️ 沒有辨識到任何內容。")
             return
-        finish(args, out, segments, an)                                                  # 7
+        finish(args, out, segments, an, store)                                           # 7
     except KeyboardInterrupt:
         print(f"\n⏹️ 已中斷。原始音檔已保留：{audio_path}\n"
               f"   之後可重跑：python meeting.py process --audio \"{audio_path}\"")
+
+
+def report_chunk_status(store: ChunkStore, out: Path):
+    total, asr_done, sum_done = store.counts()
+    if not total:
+        return
+    print(f"📊 錄音中處理狀態：共 {total} 段，轉文字完成 {asr_done}，摘要完成 {sum_done}")
+    asr_bad, sum_bad = store.needs_retry()
+    if asr_bad or sum_bad:
+        print(store.table())
+        print(f"   有段落沒處理完。補跑指令（不用重錄、不會重跑已成功的步驟）：\n"
+              f"   python meeting.py retry --session \"{out}\"")
 
 
 def mode_process(args, out: Path, src: Path):
@@ -595,14 +677,87 @@ def mode_process(args, out: Path, src: Path):
     finish(args, out, segments, an)
 
 
+def load_chunk_audio(session: Path, it: dict):
+    """讀某段的音訊：優先用區段音檔；沒有就從 audio.wav 依時間切出來。"""
+    import soundfile as sf
+    if it.get("audio_file") and (session / it["audio_file"]).is_file():
+        data, _ = sf.read(str(session / it["audio_file"]), dtype="float32", always_2d=True)
+        return data.mean(axis=1)
+    full = session / "audio.wav"
+    if not full.is_file():
+        raise FileNotFoundError("找不到區段音檔，也找不到 audio.wav")
+    data, _ = sf.read(str(full), start=int(it["start_sec"] * SR), stop=int(it["end_sec"] * SR),
+                      dtype="float32", always_2d=True)
+    return data.mean(axis=1)
+
+
+def mode_retry(args):
+    """補跑失敗的步驟。不重錄；已成功的轉文字與摘要不會重跑。"""
+    if not args.session:
+        raise SystemExit("retry 模式需要 --session 某場會議的資料夾（例如 meetings/20261218_1530）")
+    session = Path(args.session)
+    try:
+        store = ChunkStore.load(session)
+    except FileNotFoundError as e:
+        if not args.retry_minutes:
+            raise SystemExit(f"❌ {e}")
+        store = None
+    prompts = load_prompts(output_lang(args), args.prompts)
+    an = Analyzer(args, session, prompts, store)
+
+    if store:
+        print("📋 目前狀態：\n" + store.table())
+        asr_todo, _ = store.needs_retry()
+        if asr_todo:
+            print(f"\n🔁 重新轉文字（Whisper）：段落 {asr_todo}")
+            engine = asr.load_engine(asr_options(args))
+            try:
+                for cid in asr_todo:
+                    it = store.get(cid)
+                    store.update(cid, transcription_status="running")
+                    try:
+                        new = engine.transcribe(load_chunk_audio(session, it), it["start_sec"],
+                                                asr_prompt(args, prompts), on_segment=print_seg)
+                    except Exception as e:
+                        print(f"⚠️ 第 {cid} 段仍然失敗：{e}")
+                        store.update(cid, transcription_status="failed", transcription_error=str(e))
+                        continue
+                    store.save_segments(cid, new, new)
+                    store.update(cid, transcription_status="completed", transcription_error=None)
+            finally:
+                engine.close()
+            rebuild_merged(store)  # 重新做重疊去重
+
+        _, sum_todo = store.needs_retry()
+        if sum_todo:
+            print(f"\n🔁 重新產生 AI 重點摘要（只跑摘要）：段落 {sum_todo}")
+            for cid in sum_todo:
+                an.chunk_note(cid)
+        an.write_notes_file()
+        print("\n📋 補跑後狀態：\n" + store.table())
+        if not (asr_todo or sum_todo):
+            print("✅ 所有段落都已完成，沒有需要補跑的。")
+
+    if args.retry_minutes:
+        tj = session / "transcript.json"
+        if not tj.is_file():
+            raise SystemExit("❌ 找不到 transcript.json（整場文字稿還沒產生過）。請改用：python meeting.py process --audio ...")
+        segments = json.loads(tj.read_text(encoding="utf-8"))
+        print("\n🔁 重新產生會議記錄（不重跑 Whisper；成功的階段性總結會沿用）...")
+        make_all_minutes(args, session, segments, an, store, cached_stages=an.load_stages())
+        print(f"\n🎉 完成：{session.resolve()}")
+
+
 # ======================= 參數 =======================
 def build_parser():
     p = argparse.ArgumentParser(description="可設定的會議錄音/轉文字/摘要工具",
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog=__doc__)
-    p.add_argument("mode", choices=["devices", "record", "live", "batch", "process"])
-    p.add_argument("--config", help="JSON 設定檔（命令列參數優先）")
+    p.add_argument("mode", choices=["devices", "record", "live", "batch", "process", "retry"])
+    p.add_argument("--config", help="JSON 設定檔（可含註解；命令列參數優先）")
     p.add_argument("--audio", help="process 模式使用的錄音檔")
+    p.add_argument("--session", help="retry 模式：某場會議的輸出資料夾")
+    p.add_argument("--retry-minutes", action="store_true", help="retry 模式：也重新產生會議記錄（不重跑 Whisper）")
     p.add_argument("--title", default="會議", help="PDF 標題")
     p.add_argument("--outdir", default="meetings")
     p.add_argument("--mic", default=None, help="麥克風編號或名稱（見 devices）；不指定會在開始前讓你選")
@@ -638,7 +793,11 @@ def build_parser():
                    help="自訂辨識引導文字（覆蓋提示詞檔裡的 asr_hint）")
 
     g = p.add_argument_group("處理節奏")
-    g.add_argument("--chunk-min", type=float, default=5.0, help="live 模式：錄音中每幾分鐘轉一次文字（1/5/10...）")
+    g.add_argument("--chunk-min", type=float, default=5.0, help="live 模式：錄音中每幾分鐘切一段、轉一次文字（1/5/10...）")
+    g.add_argument("--overlap-sec", type=float, default=2.0,
+                   help="相鄰區段重疊的秒數（避免剛好在切點說話被截斷；整合時會去重）；0=不重疊")
+    g.add_argument("--save-chunk-audio", action=argparse.BooleanOptionalAction, default=True,
+                   help="是否另外存每段的音檔（chunks/ 資料夾，方便只補跑某一段）")
     g.add_argument("--stage-minutes", type=int, default=10, help="整場轉完後，每幾分鐘做一次階段性總結")
     g.add_argument("--chunk-notes", action=argparse.BooleanOptionalAction, default=True,
                    help="live 模式：錄音中每段轉完是否立刻做重點摘要（--no-chunk-notes 可關閉）")
@@ -651,9 +810,14 @@ def build_parser():
                    help="ollama 位址，或 openai 相容服務位址（LM Studio、vLLM 等）")
     g.add_argument("--api-key-env", default=None, help="存放 API key 的環境變數名稱（預設用各家官方名稱）")
     g.add_argument("--num-ctx", type=int, default=8192, help="ollama 上下文長度")
+    g.add_argument("--llm-context", type=int, default=None,
+                   help="告訴程式模型的上下文長度（token），用來決定逐字稿能不能一次放入；預設：ollama 取 num-ctx，雲端 100000")
     g.add_argument("--minutes-backend", default=None, choices=["ollama", "claude", "openai"],
                    help="最終會議記錄改用另一個 backend（例如平常用本機，最後一次用 claude）")
     g.add_argument("--minutes-model", default=None, help="最終會議記錄使用的模型（搭配 --minutes-backend）")
+    g.add_argument("--minutes-versions", default="both", choices=["both", "full", "topics"],
+                   help="會議記錄版本：full=逐字稿版、topics=議題回查版、both=兩份都產生")
+    g.add_argument("--max-topics", type=int, default=8, help="議題回查版最多整理幾個議題")
     g.add_argument("--output-lang", default="auto", choices=["auto", "zh", "en"],
                    help="摘要與會議記錄的語言；auto：--language en 用英文，其餘用繁中")
     return p
@@ -716,6 +880,10 @@ def main():
 
     if args.asr_plugin:
         asr.load_plugin(args.asr_plugin)
+
+    if args.mode == "retry":
+        mode_retry(args)
+        return
 
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
     out = Path(args.outdir) / stamp
