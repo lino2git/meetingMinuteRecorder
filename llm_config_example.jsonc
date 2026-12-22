@@ -1,0 +1,20 @@
+// AI 分析設定，對應 llm.py 與 minutes.py。API key 請放在環境變數。
+{
+  "backend": "ollama",              // AI 服務：ollama、claude、openai；none 只產生逐字稿
+  "llm_model": "qwen2.5:3b",         // 分段摘要與階段摘要使用的模型名稱
+  "base_url": null,                  // 服務 API 位址；null 使用 backend 預設，也可填 LM Studio 等相容網址
+  "api_key_env": null,               // API key 環境變數名稱；null 使用官方預設變數名稱
+  "llm_timeout": 180,                // 串流回應連續無新資料幾秒後視為逾時
+  "num_ctx": 8192,                   // Ollama 上下文長度；越大可讀內容越多，也越耗記憶體
+  "llm_context": null,               // 程式用來估算可輸入長度的 token 上限；null 時依服務推估
+  "minutes_backend": null,           // 最終會議記錄使用的 backend；null 時沿用 backend
+  "minutes_model": null,             // 最終會議記錄使用的模型；通常搭配 minutes_backend 設定
+  "minutes_base_url": null,          // 最終會議記錄的服務位址；null 時，同 backend 沿用 base_url
+  "minutes_api_key_env": null,       // 最終會議記錄的 API key 環境變數；null 時，同 backend 沿用 api_key_env
+  "llm_options": {},                 // 傳給後端的額外參數，例如 ollama 的 {"temperature": 0.2}
+  "minutes_llm_options": null,       // 最終會議記錄的額外參數；null 時，同 backend 沿用 llm_options
+  "llm_plugin": null,                // 自訂 LLM 後端的 .py 檔；null 不載入
+  "minutes_versions": "both",        // 輸出版本：both 逐字稿版和議題回查版、full 或 topics
+  "max_topics": 8,                   // 議題回查版最多整理的議題數
+  "output_lang": "auto"              // 輸出語言：auto 依 ASR 語言判斷，也可指定 zh 或 en
+}

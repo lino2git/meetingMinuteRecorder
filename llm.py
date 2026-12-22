@@ -1,43 +1,66 @@
 #!/usr/bin/env python3
-"""LLM 呼叫模組：ollama / claude / openai。其他模組一律透過 llm.ask_llm() 呼叫。
+"""
 
-Ollama 的處理方式（為了「AI 卡住也不能拖累其他事」）：
-  - 請求在背景小執行緒裡進行，呼叫端只在旁邊看守，不會被 Ollama 卡死
-  - 以「串流」接收回應：只要 Ollama 還在持續吐字，就算生成很久也不會逾時；
-    連續 --llm-timeout 秒（預設 180）完全沒有任何資料，才判定卡住並放棄這次請求
-  - 等待超過 30 秒會每 30 秒印一行，方便觀察
-  - 可從外部取消（cancel 事件），停止錄音後不必乾等
+LLM 呼叫模組：其他模組一律透過 llm.ask_llm() 呼叫 AI。
+
+主要功能：
+  - 內建 ollama / claude / openai 三種後端
+  - 開始前檢查服務是否可用、提供上下文長度
+  - 組出最終會議記錄專用的設定
+
+概念：
+  - 以「註冊表」管理後端，換 AI 服務不必改其他模組
+  - Ollama 以背景執行緒串流接收：持續吐字就不逾時，完全沒資料超過 --llm-timeout 才放棄，且可取消
+
+新增後端（另寫 my_llm.py，執行時加 --llm-plugin my_llm.py --backend my-llm）：
+
+    from llm import LLMBackend, register_llm
+
+    @register_llm("my-llm")
+    class MyLLM(LLMBackend):
+        default_model = "模型名稱"
+        def generate(self, prompt, args, model, cancel=None, label=""):
+            return "模型回覆的文字"
+        def check(self, args, model):           # 可省略；回傳問題說明，正常回 None
+            return None
+        def context_tokens(self, args):         # 可省略；預設 100000
+            return 32000
+
 """
 import argparse
 import builtins
+import importlib.util
 import json
 import os
 import threading
 import time
+from pathlib import Path
 
 log = builtins.print      # meeting.py 會換成「會避開錄音狀態列」的 print
 HEARTBEAT_SEC = 30.0      # 等待多久開始印「還在等」
 
 
+# AI 長時間沒有回應的例外
 class LLMTimeout(RuntimeError):
     """AI 在設定的秒數內完全沒有回應。"""
 
 
+# 呼叫被外部取消的例外
 class LLMCancelled(RuntimeError):
     """呼叫被外部取消（例如已停止錄音，不需要再等）。"""
 
 
-DEFAULT_MODELS = {
-    "ollama": "qwen2.5:3b",
-    "claude": "claude-sonnet-5-5",
-    "openai": "gpt-4o-mini",  # 請改成你帳號可用的模型
-}
+# 取出自由欄位 llm_options
+def _options(args) -> dict:
+    return dict(getattr(args, "llm_options", None) or {})
 
 
+# 取得逾時秒數
 def _timeout(args) -> float:
     return float(getattr(args, "llm_timeout", None) or 180)
 
 
+# 中止進行中的 Ollama 連線
 def _abort(box: dict) -> None:
     box["abort"] = True
     r = box.get("resp")
@@ -48,6 +71,7 @@ def _abort(box: dict) -> None:
             pass
 
 
+# 以串流呼叫 Ollama，並監看逾時與取消
 def _ollama(prompt: str, args, model: str, cancel, label: str) -> str:
     import requests
     base = (args.base_url or "http://localhost:11434").rstrip("/")
@@ -58,12 +82,13 @@ def _ollama(prompt: str, args, model: str, cancel, label: str) -> str:
     box = {"last": time.time(), "resp": None, "text": None, "err": None, "abort": False}
     done = threading.Event()
 
+    # 背景執行緒：送出請求並收集串流回應
     def worker():
         try:
             r = requests.post(
                 f"{base}/api/generate",
                 json={"model": model, "prompt": prompt, "stream": True,
-                      "options": {"num_ctx": args.num_ctx}},
+                      "options": {"num_ctx": args.num_ctx, **_options(args)}},
                 stream=True, timeout=(10, timeout + 30),  # 真正的逾時判斷在下面的看守迴圈；這裡只是保險
             )
             box["resp"] = r
@@ -112,47 +137,172 @@ def _ollama(prompt: str, args, model: str, cancel, label: str) -> str:
     return box["text"] or ""
 
 
-def ask_llm(prompt: str, args, cancel=None, label: str = "") -> str:
-    """cancel：threading.Event，被 set 時盡快放棄（目前只有 ollama 支援）。label：印在進度訊息裡的說明。"""
-    b = args.backend
-    model = args.llm_model or DEFAULT_MODELS[b]
-    key = os.environ.get(args.api_key_env) if args.api_key_env else None
+# ======================= 介面與註冊 =======================
+# 所有 LLM 後端的共同介面
+class LLMBackend:
+    default_model = None
 
-    if b == "ollama":
+    # 送出提示詞並回傳模型文字（由子類別實作）
+    def generate(self, prompt: str, args, model: str, cancel=None, label: str = "") -> str:
+        raise NotImplementedError
+
+    # 開始前檢查服務是否可用
+    def check(self, args, model: str):
+        """開始前的檢查：有問題回傳說明文字，正常回傳 None。"""
+        return None
+
+    # 回報模型可用的上下文長度
+    def context_tokens(self, args) -> int:
+        return 100000
+
+
+_REGISTRY: dict = {}
+
+
+# 裝飾器：用名稱註冊一個 LLM 後端
+def register_llm(name: str):
+    # 實際把後端放進註冊表
+    def deco(cls):
+        _REGISTRY[name] = cls()
+        return cls
+    return deco
+
+
+# 列出已註冊的後端名稱
+def available_backends() -> list:
+    return sorted(_REGISTRY)
+
+
+# 載入使用者自訂的後端程式檔
+def load_plugin(path: str) -> None:
+    """載入自訂的 .py（裡面用 @register_llm 註冊後端）。"""
+    p = Path(path)
+    if not p.is_file():
+        raise SystemExit(f"❌ 找不到 LLM 外掛檔：{path}")
+    spec = importlib.util.spec_from_file_location(p.stem, p)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+
+# 確認指定的後端名稱存在
+def validate_backends(args) -> None:
+    """外掛載入後呼叫：確認 backend 名稱存在。"""
+    for key, value, extra in (("backend", args.backend, ["none"]), ("minutes_backend", args.minutes_backend, [])):
+        allowed = available_backends() + extra
+        if value is not None and value not in allowed:
+            raise SystemExit(f"❌ 未知的 {key}：{value}（可用：{', '.join(allowed)}）")
+
+
+# 依名稱取得後端
+def _get(name: str) -> LLMBackend:
+    if name not in _REGISTRY:
+        raise ValueError(f"未知的 backend：{name}")
+    return _REGISTRY[name]
+
+
+# 從指定的環境變數讀取 API key
+def _key(args):
+    return os.environ.get(args.api_key_env) if args.api_key_env else None
+
+
+# 檢查 API key 環境變數是否存在
+def _key_problem(args, default_env: str, name: str):
+    env = args.api_key_env or default_env
+    return None if os.environ.get(env) else f"找不到環境變數 {env}（{name} 的 API key）。"
+
+
+# ======================= 內建後端 =======================
+# 本機 Ollama 後端
+@register_llm("ollama")
+class OllamaBackend(LLMBackend):
+    default_model = "qwen2.5:3b"
+
+    # 呼叫 Ollama 產生文字
+    def generate(self, prompt, args, model, cancel=None, label=""):
         return _ollama(prompt, args, model, cancel, label)
-    if b == "claude":
+
+    # 確認 Ollama 已啟動且模型已下載
+    def check(self, args, model):
+        return _ollama_problem(args.base_url, model)
+
+    # 以 num_ctx 作為上下文長度
+    def context_tokens(self, args):
+        return int(_options(args).get("num_ctx", args.num_ctx))
+
+
+# Claude API 後端
+@register_llm("claude")
+class ClaudeBackend(LLMBackend):
+    default_model = "claude-sonnet-5-5"
+
+    # 呼叫 Claude 產生文字
+    def generate(self, prompt, args, model, cancel=None, label=""):
         import anthropic
-        client = anthropic.Anthropic(api_key=key, timeout=_timeout(args))  # key 為 None 時讀取 ANTHROPIC_API_KEY
-        msg = client.messages.create(model=model, max_tokens=3000,
-                                     messages=[{"role": "user", "content": prompt}])
+        client = anthropic.Anthropic(api_key=_key(args), timeout=_timeout(args))  # key 為 None 時讀取 ANTHROPIC_API_KEY
+        msg = client.messages.create(**{"model": model, "max_tokens": 3000,
+                                        "messages": [{"role": "user", "content": prompt}], **_options(args)})
         return msg.content[0].text.strip()
-    if b == "openai":
+
+    # 確認有設定 Claude 金鑰
+    def check(self, args, model):
+        return _key_problem(args, "ANTHROPIC_API_KEY", "claude")
+
+
+# OpenAI 及相容服務後端
+@register_llm("openai")
+class OpenAIBackend(LLMBackend):
+    default_model = "gpt-4o-mini"  # 請改成你帳號可用的模型
+
+    # 呼叫 OpenAI 相容介面產生文字
+    def generate(self, prompt, args, model, cancel=None, label=""):
         from openai import OpenAI
-        client = OpenAI(api_key=key, base_url=args.base_url, timeout=_timeout(args))  # None 時讀取 OPENAI_API_KEY
-        r = client.chat.completions.create(model=model,
-                                           messages=[{"role": "user", "content": prompt}])
+        client = OpenAI(api_key=_key(args), base_url=args.base_url, timeout=_timeout(args))  # None 時讀取 OPENAI_API_KEY
+        r = client.chat.completions.create(**{"model": model,
+                                              "messages": [{"role": "user", "content": prompt}], **_options(args)})
         return r.choices[0].message.content.strip()
-    raise ValueError(f"未知的 backend：{b}")
+
+    # 確認有金鑰或自訂服務位址
+    def check(self, args, model):
+        return None if args.base_url else _key_problem(args, "OPENAI_API_KEY", "openai")
 
 
+# ======================= 對外介面 =======================
+# 其他模組呼叫 AI 的統一入口
+def ask_llm(prompt: str, args, cancel=None, label: str = "") -> str:
+    """cancel：threading.Event，被 set 時盡快放棄（內建後端只有 ollama 支援）。label：印在進度訊息裡的說明。"""
+    backend = _get(args.backend)
+    return backend.generate(prompt, args, args.llm_model or backend.default_model, cancel=cancel, label=label)
+
+
+# 組出最終會議記錄專用的 LLM 設定
 def minutes_args(args):
-    """最終會議記錄用的設定：有指定 --minutes-backend 就改用它（例如平常用本機，最後一次用 claude）。"""
-    if not args.minutes_backend:
+    """最終會議記錄用的設定。與分段摘要同一個後端時沿用模型、位址、金鑰變數；
+    換後端時不沿用（避免把 A 服務的位址或金鑰送給 B 服務）。"""
+    backend, model, url, key_env = (getattr(args, k, None) for k in
+                                    ("minutes_backend", "minutes_model", "minutes_base_url", "minutes_api_key_env"))
+    options = getattr(args, "minutes_llm_options", None)
+    if not (backend or model or url or key_env or options is not None):
         return args
     margs = argparse.Namespace(**vars(args))
-    margs.backend = args.minutes_backend
-    margs.llm_model = args.minutes_model
-    margs.base_url = None
+    margs.backend = backend or args.backend
+    same = margs.backend == args.backend
+    margs.llm_model = model or (args.llm_model if same else None)
+    margs.base_url = url or (args.base_url if same else None)
+    margs.api_key_env = key_env or (args.api_key_env if same else None)
+    margs.llm_options = options if options is not None else (getattr(args, "llm_options", None) if same else None)
     return margs
 
 
+# 取得模型上下文長度（可手動覆蓋）
 def context_tokens(args) -> int:
-    """模型上下文長度（token）。可用 --llm-context 覆蓋；ollama 取 num_ctx，雲端模型預設 100000。"""
+    """模型上下文長度（token）。可用 --llm-context 覆蓋；否則由後端決定。"""
     if getattr(args, "llm_context", None):
         return int(args.llm_context)
-    return int(args.num_ctx) if args.backend == "ollama" else 100000
+    backend = _REGISTRY.get(args.backend)
+    return backend.context_tokens(args) if backend else 100000
 
 
+# 查詢 Ollama 服務與模型是否就緒
 def _ollama_problem(base_url, model):
     import requests
     base = (base_url or "http://localhost:11434").rstrip("/")
@@ -167,21 +317,20 @@ def _ollama_problem(base_url, model):
     return None
 
 
+# 檢查會用到的所有 AI 服務並回傳問題清單
 def check_backend(args) -> list:
     """開始前檢查 AI 服務能不能用，回傳問題清單（空清單 = 正常）。基本分析與最終會議記錄用的 backend 都會檢查。"""
     problems, seen = [], set()
     for a in (args, minutes_args(args)):
-        b = a.backend
-        model = a.llm_model or DEFAULT_MODELS.get(b)
-        if b == "none" or (b, model) in seen:
+        if a.backend == "none":
             continue
-        seen.add((b, model))
-        if b == "ollama":
-            msg = _ollama_problem(a.base_url, model)
-            if msg:
-                problems.append(msg)
-        elif b in ("claude", "openai"):
-            env = a.api_key_env or ("ANTHROPIC_API_KEY" if b == "claude" else "OPENAI_API_KEY")
-            if not os.environ.get(env) and not (b == "openai" and a.base_url):
-                problems.append(f"找不到環境變數 {env}（{b} 的 API key）。")
+        backend = _get(a.backend)
+        model = a.llm_model or backend.default_model
+        key = (a.backend, model, a.base_url, a.api_key_env)
+        if key in seen:
+            continue
+        seen.add(key)
+        msg = backend.check(a, model)
+        if msg:
+            problems.append(msg)
     return problems

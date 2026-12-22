@@ -1,35 +1,42 @@
 #!/usr/bin/env python3
 """
-會議記錄產生模組：一次產生兩份，互相對照。
+會議記錄產生模組：產生兩種版本，方便互相對照。
 
 版本 1「逐字稿版」（minutes_transcript）
-    直接讀整場逐字稿產生會議記錄。
-    逐字稿放得進模型上下文就一次輸入；放不進去（例如本機小模型 + 長會議）就自動改成
-    「分段摘要 → 逐層壓縮 → 整合」，不會把整份逐字稿硬塞進去。
+  整場逐字稿一次輸入；放不進模型上下文時，改為「分段摘要 → 逐層壓縮 → 整合」。
 
 版本 2「議題回查版」（minutes_topics）
-    1) 讀每個階段的摘要（整場轉完後產生，另含錄音中每 N 分鐘的重點摘要），請 AI 建立議題清單與重要性
-    2) 對每個重要議題，依「時間範圍 + 關鍵字」回頭從逐字稿找出相關片段
-    3) 用這些原始片段逐議題整理（討論、決議、待辦、未解問題）
-    4) 再把各議題整理成會議記錄
-    這樣分段摘要漏掉的細節，會在回查原文時補回來，也不必一次放入整場逐字稿。
+  1) 由各階段摘要建立議題清單與重要性
+  2) 依時間範圍與關鍵字，回頭從逐字稿找出相關片段
+  3) 逐議題整理討論、決議、待辦與未解問題
+  4) 整合成會議記錄
+
+概念：
+  - 用上下文預算控制每次輸入長度，小模型也能處理長會議
+  - 回查原文可補回分段摘要漏掉的細節
+  - 一個版本失敗不影響另一個版本
 """
 import re
+from pathlib import Path
 
 import llm
 from common import estimate_tokens, fmt_time, segments_to_text
 from prompts import render
+from pdf_output import make_pdf
+from ui import print
 
 TIME_RE = re.compile(r"(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—~～到至]+\s*(\d{1,2}:\d{2}(?::\d{2})?)")
 RESERVE = 700  # 預留給提示詞本身與輸出的 token
 
 
+# 計算單次呼叫可放入的輸入 token 數
 def input_budget(a) -> int:
     """單次呼叫可以放多少 token 的輸入（取上下文長度的 60%，其餘留給提示詞與模型輸出）。"""
     return int(llm.context_tokens(a) * 0.6)
 
 
 # ======================= 分層壓縮 =======================
+# 摘要太長時分組壓縮，直到放得進一次呼叫
 def reduce_blocks(blocks, P, margs, budget: int, log=print):
     """blocks 合起來超過預算時，分組壓縮，直到放得進一次呼叫。"""
     limit = max(500, budget - RESERVE)
@@ -66,12 +73,14 @@ def reduce_blocks(blocks, P, margs, budget: int, log=print):
     return blocks
 
 
+# 超過預算時截斷文字
 def _fit(text: str, budget: int) -> str:
     limit = max(500, budget - RESERVE)
     return text if estimate_tokens(text) <= limit else text[:limit]
 
 
 # ======================= 版本 1：逐字稿版 =======================
+# 產生逐字稿版會議記錄
 def minutes_full(args, P, segments, stages, log=print):
     margs = llm.minutes_args(args)
     budget = input_budget(margs)
@@ -97,6 +106,7 @@ def minutes_full(args, P, segments, stages, log=print):
 
 
 # ======================= 版本 2：議題回查版 =======================
+# 把重要性文字轉成排序值
 def _importance(s: str) -> int:
     s = s.lower()
     if "高" in s or "high" in s:
@@ -106,6 +116,7 @@ def _importance(s: str) -> int:
     return 1
 
 
+# 解析 AI 輸出的議題清單
 def parse_topics(raw: str) -> list:
     """解析 AI 輸出的議題清單（一行一個，欄位用｜或 | 分隔）。小模型比較容易遵守這種格式，比 JSON 穩定。"""
     topics = []
@@ -124,11 +135,13 @@ def parse_topics(raw: str) -> list:
     return topics
 
 
+# 時間字串轉成秒數
 def _to_sec(t: str) -> float:
     nums = [int(x) for x in t.split(":")]
     return nums[0] * 3600 + nums[1] * 60 + nums[2] if len(nums) == 3 else nums[0] * 60 + nums[1]  # 兩段視為 分:秒
 
 
+# 依時間範圍與關鍵字回查相關逐字稿
 def retrieve_segments(segments, topic: dict, max_chars: int, pad: float = 60.0):
     """回頭從逐字稿找出和議題相關的句子：落在 AI 標的時間範圍內（前後各多抓 pad 秒），或含有關鍵字。
     超過字數上限時，依相關程度挑分數高的。回傳 (文字, 資訊)。"""
@@ -160,6 +173,7 @@ def retrieve_segments(segments, topic: dict, max_chars: int, pad: float = 60.0):
                                    "span": f"{fmt_time(sel[0]['start'])}-{fmt_time(sel[-1]['end'])}" if sel else ""}
 
 
+# 產生議題回查版會議記錄
 def minutes_topics(args, P, segments, stages, notes, log=print):
     margs = llm.minutes_args(args)
     budget = input_budget(margs)
@@ -219,6 +233,7 @@ def minutes_topics(args, P, segments, stages, notes, log=print):
         return None
 
 
+# 依設定產生一種或兩種版本
 def generate(args, P, segments, stages, notes, log=print) -> list:
     """依 --minutes-versions（both/full/topics）產生會議記錄，回傳成功的結果清單。"""
     results = []
@@ -231,4 +246,22 @@ def generate(args, P, segments, stages, notes, log=print) -> list:
         r = minutes_topics(args, P, segments, stages, notes, log)
         if r:
             results.append(r)
+    return results
+
+
+# 做階段摘要、產生會議記錄並寫出檔案
+def make_all_minutes(args, out: Path, segments, analyzer, store, cached_stages=None):
+    """Create stage summaries, meeting-minute Markdown/PDF files, and topic audit files."""
+    analyzer.summarize_stages(segments, cached=cached_stages)
+    notes = store.notes() if store else []
+    results = generate(args, analyzer.P, segments, analyzer.stage_pairs(), notes, log=print)
+    if not results:
+        print("⚠️ 沒有產生任何會議記錄。若是 AI 出錯，可用 retry --retry-minutes 重試（不會重跑 Whisper）。")
+    for result in results:
+        (out / f"{result['stem']}.md").write_text(
+            f"> {result['note']}\n\n{result['text']}\n", encoding="utf-8")
+        sections = [("產生方式", result["note"]), ("", result["text"])] + result["extra"]
+        make_pdf(out / f"{result['stem']}.pdf", f"{args.title} - {result['label']}", sections)
+        for name, content in result["files"].items():
+            (out / name).write_text(content, encoding="utf-8")
     return results

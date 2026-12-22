@@ -18,7 +18,12 @@
     2. 在 PROMPT_SETS 新增一組，例如 PROMPT_SETS["weekly"]，執行時加 --prompts weekly
     3. 不動程式，寫一個 JSON 檔，執行時加 --prompts my_prompts.json
        JSON 只需要寫想覆蓋的欄位，其餘沿用 default：
-           {"zh": {"minutes": "你是秘書……\n{text}"}}
+           {"zh": {"minutes": "你是秘書……
+{text}"}}
+
+主要功能與概念：
+  - 提示詞與程式邏輯分開，調整 AI 的寫法不必改流程
+  - 自訂內容只需覆蓋想改的欄位，其餘沿用 default
 """
 import json
 from pathlib import Path
@@ -240,6 +245,7 @@ Other minor topics (for reference): {other}
 }
 
 
+# 載入指定語言的提示詞，可用自訂內容覆蓋預設
 def load_prompts(lang: str, source: str = "default") -> dict:
     """回傳指定語言的提示詞 dict。source：內建組名，或 JSON 檔路徑（缺的欄位沿用 default）。"""
     default = PROMPT_SETS["default"]
@@ -260,6 +266,7 @@ def load_prompts(lang: str, source: str = "default") -> dict:
     return result
 
 
+# 把變數填入提示詞模板
 def render(template: str, **values) -> str:
     """把 {text}、{prev} 換成內容。用 replace 而不是 str.format，
     所以自訂提示詞裡出現其他大括號（例如 JSON 範例）也不會出錯。"""

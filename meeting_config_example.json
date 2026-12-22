@@ -1,0 +1,19 @@
+{
+  "title": "週會",
+  "language": "zh",
+  "vocab": "",
+  "asr": "faster-whisper",
+  "asr_model": "large-v3",
+  "final_asr_model": "large-v3",
+  "final_pass": true,
+  "batch_size": 8,
+  "device": "auto",
+  "chunk_min": 5,
+  "stage_minutes": 10,
+  "chunk_notes": true,
+  "backend": "ollama",
+  "llm_model": "qwen2.5:3b",
+  "num_ctx": 8192,
+  "prompts": "default",
+  "outdir": "meetings"
+}

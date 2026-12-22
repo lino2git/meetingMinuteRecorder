@@ -1,0 +1,19 @@
+// 語音辨識設定，對應 asr.py。
+{
+  "asr": "faster-whisper",          // ASR 引擎名稱；目前支援 faster-whisper、hf-whisper 與已註冊外掛
+  "asr_model": "large-v3",          // 錄音中轉錄使用的模型名稱或路徑；null 時用引擎預設
+  "final_pass": true,                // 錄音結束後是否重新辨識完整音檔；關閉時沿用 live 區段文字
+  "final_asr": null,                 // 最終整場轉錄使用的引擎；null 時沿用 asr
+  "final_asr_model": null,           // 最終整場轉錄使用的模型；null 時沿用 asr_model
+  "batch_size": 8,                   // 最終轉錄批次大小；0 關閉批次，降低此值可減少顯示卡記憶體需求
+  "language": "zh",                 // 語言代碼；zh 中文/台語/中英夾雜，en 英文，auto 自動偵測單一語言
+  "device": "auto",                 // 推論裝置：auto 自動、cuda NVIDIA GPU、cpu 處理器
+  "compute_type": null,              // 運算精度；null 使用裝置預設，VRAM 不足可試 int8_float16
+  "beam_size": 5,                    // beam search 寬度；提高可能更準但更慢
+  "no_repeat_ngram_size": 0,         // 防止重複 n-gram；0 關閉，台語模型可試 8
+  "repetition_penalty": 1.0,         // 重複內容懲罰；1.0 關閉，稍微提高可抑制重複句
+  "condition_on_previous_text": true,// 是否用前文輔助辨識；重複嚴重時可設 false
+  "multilingual": false,             // 是否逐段自動判語言；適合整段語言交替，不適合同句混語
+  "vocab": "",                       // 專有名詞提示，用逗號分隔，例如產品名、人名或技術詞
+  "asr_prompt": null                 // ASR 引導文字；null 時使用 prompts.py 的 asr_hint
+}

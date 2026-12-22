@@ -1,0 +1,18 @@
+// 流程層設定。ASR 與 LLM 設定會先從各自檔案載入；本檔同名欄位優先。
+// 命令列參數優先於所有設定檔。
+{
+  "asr_config": "asr_config.example.jsonc", // ASR 設定檔路徑；相對路徑以本檔所在資料夾為準
+  "llm_config": "llm_config.example.jsonc", // LLM 設定檔路徑；相對路徑以本檔所在資料夾為準
+  "title": "週會",                       // 會議標題；用於 PDF 標題
+  "outdir": "meetings",                  // 輸出根目錄；每場會議會建立時間戳子資料夾
+  "mic": null,                            // 麥克風編號或名稱；null 時互動選擇
+  "non_interactive": false,               // true 時不詢問麥克風或開始錄音確認
+  "prompts": "default",                   // prompts.py 內建提示詞組名稱，或自訂 JSON 提示詞檔路徑
+  "chunk_min": 5,                          // live 模式每段錄音分鐘數
+  "overlap_sec": 2,                        // 相鄰錄音區段重疊秒數；有助降低切段漏字
+  "save_chunk_audio": true,                // 是否另外保存每段音訊，供 retry 使用
+  "chunk_notes": true,                     // live 模式是否為每個轉錄區段產生即時重點
+  "stage_minutes": 10,                     // 全場逐字稿分成幾分鐘一段產生階段摘要
+  "recording_thread_priority": 1,          // Windows 錄音執行緒優先權；1 高於一般，0 一般，-1 低於一般
+  "background_thread_priority": -1         // Windows ASR/LLM 背景執行緒優先權；1 高於一般，0 一般，-1 低於一般
+}
