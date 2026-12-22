@@ -7,7 +7,20 @@
   - 逐字稿統一格式為「句子清單」：{"start": 秒, "end": 秒, "text": 文字}
 """
 
+from pathlib import Path
+
 SR = 16000
+
+
+# 回傳放中間檔的資料夾；舊版會議資料夾（檔案都在最外層）沿用原位置
+def detail_dir(out) -> Path:
+    out = Path(out)
+    if any((out / n).is_file() for n in ("chunks.json", "transcript.json")):
+        return out
+    d = out / "detail"
+    if out.is_dir():
+        d.mkdir(exist_ok=True)
+    return d
 
 
 # 秒數轉成 時:分:秒

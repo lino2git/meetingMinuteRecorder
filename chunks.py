@@ -18,7 +18,7 @@ import threading
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from common import SR, fmt_time
+from common import SR, detail_dir, fmt_time
 from ui import print
 
 
@@ -26,7 +26,8 @@ from ui import print
 class ChunkStore:
     # 設定輸出資料夾、重疊秒數與是否保存區段音檔
     def __init__(self, out, overlap_sec: float = 0.0, save_audio: bool = True):
-        self.out = Path(out)
+        self.root = Path(out)          # 會議資料夾（audio.wav 在這裡）
+        self.out = detail_dir(out)     # 區段狀態與檔案放這裡
         self.dir = self.out / "chunks"
         self.path = self.out / "chunks.json"
         self.overlap_sec = overlap_sec
@@ -38,7 +39,7 @@ class ChunkStore:
     # 從 chunks.json 讀回先前的會議狀態
     @classmethod
     def load(cls, out):
-        path = Path(out) / "chunks.json"
+        path = detail_dir(out) / "chunks.json"
         if not path.is_file():
             raise FileNotFoundError(f"找不到 {path}（這個資料夾不是 live 模式錄的，或還沒切出任何區段）")
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -131,7 +132,7 @@ class ChunkStore:
         if audio_file and (self.out / audio_file).is_file():
             data, _ = sf.read(str(self.out / audio_file), dtype="float32", always_2d=True)
             return data.mean(axis=1)
-        full = self.out / "audio.wav"
+        full = self.root / "audio.wav"
         if not full.is_file():
             raise FileNotFoundError("找不到區段音檔，也找不到 audio.wav")
         data, _ = sf.read(str(full), start=int(item["start_sec"] * SR), stop=int(item["end_sec"] * SR),

@@ -44,6 +44,7 @@ setx OPENAI_API_KEY "你的key"
 
 .venv\Scripts\python.exe meeting.py batch --mic 1 --llm-model qwen2.5:7b
 .venv\Scripts\python.exe meeting.py live --asr-model phate334/Breeze-ASR-26-int8-CT2 --no-repeat-ngram-size 8
+.venv\Scripts\python.exe meeting.py live --asr-model phate334/Breeze-ASR-26-int8-CT2 --no-repeat-ngram-size 8 --llm-model qwen2.5:7b --no-chunk-notes
 
 ```powershell
 python meeting.py devices                 # 先找出麥克風編號
@@ -268,12 +269,12 @@ python meeting.py live --config meeting_config.json --chunk-min 1   # 命令列�
 
 每次執行會產生 `meetings/日期_時間/`：
 
-| 檔案 | 說明 | 產生條件 |
-|---|---|---|
-| `audio.wav`（或原副檔名） | 完整錄音 | 所有模式 |
-| `transcript.txt` / `transcript.pdf` | 逐字稿（含時間戳記） | `batch`、`live`、`process` |
-| `live_notes.md` | 每段重點與階段性總結，邊跑邊寫入，中途當機也保留 | 有啟用分析時 |
-| `minutes_transcript.md/.pdf`、`minutes_topics.md/.pdf`、`topics.md`、`stages.md` | 兩版會議記錄、議題清單、階段性摘要 | 有啟用分析時 |
+| 位置 | 內容 |
+|---|---|
+| 最外層 | `audio.wav`（或原副檔名）、`transcript.pdf`、`minutes_transcript.pdf`、`minutes_topics.pdf` |
+| `detail/` | 逐字稿 txt/json、會議記錄 md、階段摘要、`topics.md`、`live_notes.md`、`live_transcript.txt`、`chunks.json`、`chunks/` |
+
+retry 需要 `detail/`，不要單獨刪除或搬走。舊版產生的會議資料夾仍可直接 retry。
 
 ---
 

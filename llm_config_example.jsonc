@@ -8,7 +8,7 @@
   "num_ctx": 8192,                   // Ollama 上下文長度；越大可讀內容越多，也越耗記憶體
   "llm_context": null,               // 程式用來估算可輸入長度的 token 上限；null 時依服務推估
   "minutes_backend": null,           // 最終會議記錄使用的 backend；null 時沿用 backend
-  "minutes_model": null,             // 最終會議記錄使用的模型；通常搭配 minutes_backend 設定
+  "minutes_model": "qwen2.5:7b",     // 最終會議記錄使用的模型（先執行 ollama pull）；改用其他 backend 時要一起改或設 null
   "minutes_base_url": null,          // 最終會議記錄的服務位址；null 時，同 backend 沿用 base_url
   "minutes_api_key_env": null,       // 最終會議記錄的 API key 環境變數；null 時，同 backend 沿用 api_key_env
   "llm_options": {},                 // 傳給後端的額外參數，例如 ollama 的 {"temperature": 0.2}

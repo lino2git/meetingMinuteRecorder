@@ -159,14 +159,22 @@ def run_recorder(out_wav, args, mic, on_chunk=None, status_extra=None):
     errors: list = []
     clock: dict = {}
     stats = {"overflow": 0, "chunk_errors": 0, "last_error": ""}
+    done = threading.Event()  # 錄音執行緒真正收尾完成才會 set
     saved_console = disable_quickedit()
-    t = threading.Thread(target=recorder, name="recorder",
-                         args=(out_wav, on_chunk, stop, chunk_sec, effective_overlap(args), mic, errors, clock, stats))
+    rec_args = (out_wav, on_chunk, stop, chunk_sec, effective_overlap(args), mic, errors, clock, stats)
+
+    # 執行錄音，結束時（含出錯）一定發出完成訊號
+    def record_then_signal():
+        try:
+            recorder(*rec_args)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=record_then_signal, name="recorder")
     t.start()
     announced, last_tick, seen_over, seen_err = False, -1, 0, 0
     try:
-        while t.is_alive():
-            t.join(timeout=0.25)
+        while not done.wait(0.25):
             if "t0" not in clock:
                 continue
             if not announced:
@@ -189,7 +197,13 @@ def run_recorder(out_wav, args, mic, on_chunk=None, status_extra=None):
     except KeyboardInterrupt:
         print("\n⏹️  停止錄音...")
         stop.set()
-    t.join()
+    # 不能只靠 t.join()：Ctrl+C 打斷 join 後，Python 3.12 以前可能誤判執行緒已結束
+    while True:
+        try:
+            if done.wait(0.25):
+                break
+        except KeyboardInterrupt:
+            print("⏳ 正在儲存最後一段錄音，請稍候...")
     clear_status()
     restore_console(saved_console)
     if errors:

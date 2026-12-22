@@ -16,7 +16,7 @@ from pathlib import Path
 
 from chunks import ChunkStore
 import llm
-from common import chunk_by_time, fmt_time, segments_to_text
+from common import chunk_by_time, detail_dir, fmt_time, segments_to_text
 from prompts import render
 from ui import print
 
@@ -26,10 +26,10 @@ class Analyzer:
 
     # 保存參數、提示詞與區段儲存物件，並初始化逾時與取消狀態
     def __init__(self, args, out: Path, prompts: dict, store: ChunkStore = None):
-        self.args, self.out, self.P, self.store = args, out, prompts, store
+        self.args, self.out, self.P, self.store = args, detail_dir(out), prompts, store
         self.on = args.backend != "none"
         self.stages: list = []  # [(時段標籤, 內容, 是否成功)]
-        self.notes_path = out / "live_notes.md"
+        self.notes_path = self.out / "live_notes.md"
         self.cancel = threading.Event()  # 被 set 時，進行中的 AI 請求會立刻放棄
         self._timeouts = 0               # 連續逾時次數
         self.breaker_open = False        # 連續逾時 2 次後暫停錄音中的摘要，避免後面每一段都白等

@@ -20,7 +20,7 @@ import re
 from pathlib import Path
 
 import llm
-from common import estimate_tokens, fmt_time, segments_to_text
+from common import detail_dir, estimate_tokens, fmt_time, segments_to_text
 from prompts import render
 from pdf_output import make_pdf
 from ui import print
@@ -258,10 +258,10 @@ def make_all_minutes(args, out: Path, segments, analyzer, store, cached_stages=N
     if not results:
         print("⚠️ 沒有產生任何會議記錄。若是 AI 出錯，可用 retry --retry-minutes 重試（不會重跑 Whisper）。")
     for result in results:
-        (out / f"{result['stem']}.md").write_text(
+        (detail_dir(out) / f"{result['stem']}.md").write_text(
             f"> {result['note']}\n\n{result['text']}\n", encoding="utf-8")
         sections = [("產生方式", result["note"]), ("", result["text"])] + result["extra"]
         make_pdf(out / f"{result['stem']}.pdf", f"{args.title} - {result['label']}", sections)
         for name, content in result["files"].items():
-            (out / name).write_text(content, encoding="utf-8")
+            (detail_dir(out) / name).write_text(content, encoding="utf-8")
     return results

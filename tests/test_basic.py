@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import asr
 import llm
 from chunks import ChunkStore, merge_overlap
+from common import detail_dir
 from json_proc import load_jsonc
 from meeting import build_parser
 from config import apply_config_defaults
@@ -172,7 +173,7 @@ asr.register_asr("broken")(BrokenASR)
 # retry 流程的測試
 class RetryTest(unittest.TestCase):
     # 建立假會議資料夾並執行 retry
-    def run_retry(self, source, engine="fake"):
+    def run_retry(self, source, engine="fake", old_layout=False):
         import numpy as np
         with tempfile.TemporaryDirectory() as d:
             out = Path(d)
@@ -180,18 +181,29 @@ class RetryTest(unittest.TestCase):
             store.register(0, 0.0, np.zeros(16000 * 3, dtype=np.int16))
             store.update(1, transcription_status="failed")
             old = [{"start": 100, "end": 101, "text": "原本內容"}]
-            (out / "transcript.json").write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
-            (out / "transcript_source.txt").write_text(source, encoding="utf-8")
-            (out / "stages.json").write_text("[]", encoding="utf-8")
+            (store.out / "transcript.json").write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+            (store.out / "transcript_source.txt").write_text(source, encoding="utf-8")
+            (store.out / "stages.json").write_text("[]", encoding="utf-8")
+            if old_layout:  # 模擬舊版：所有檔案都在最外層
+                for f in list(store.out.iterdir()):
+                    f.rename(out / f.name)
+                store.out.rmdir()
             a = build_parser().parse_args(["retry", "--session", d, "--asr", engine, "--backend", "none"])
             mode_retry(a)
-            return (out / "transcript.json").read_text(encoding="utf-8"), (out / "stages.json").exists()
+            data = detail_dir(out)
+            self.assertEqual(data == out, old_layout)
+            return (data / "transcript.json").read_text(encoding="utf-8"), (data / "stages.json").exists()
 
     # 即時逐字稿應被更新
     def test_live_transcript_updated(self):
         text, stages = self.run_retry("live")
         self.assertIn("補回", text)
         self.assertFalse(stages)
+
+    # 舊版資料夾沿用原位置
+    def test_old_layout(self):
+        text, _ = self.run_retry("live", old_layout=True)
+        self.assertIn("補回", text)
 
     # 全部失敗時不改寫逐字稿
     def test_all_failed_keeps_transcript(self):

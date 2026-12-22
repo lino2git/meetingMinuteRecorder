@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 from chunks import ChunkStore, chunk_overlap_zone, merge_overlap
-from common import segments_to_text
+from common import detail_dir, segments_to_text
 from asr import build_prompt
 from thread_utils import set_current_thread_priority
 from ui import print, print_segment
@@ -77,7 +77,7 @@ class LivePipeline:
     def _asr_loop(self):
         set_current_thread_priority("background")  # 背景處理優先權低於一般，讓位給錄音（Windows）
         tail = ""
-        live_txt = self.out / "live_transcript.txt"
+        live_txt = detail_dir(self.out) / "live_transcript.txt"
         st = self.store
         try:
             while True:

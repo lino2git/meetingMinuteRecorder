@@ -49,9 +49,8 @@ live 模式的流程：
     # 命令列參數會覆蓋設定檔
 
 輸出（每場會議一個資料夾）：
-    audio.wav  chunks.json  chunks/  live_transcript.txt  live_notes.md
-    transcript.txt/.json/.pdf  stages.md/.json
-    minutes_transcript.md/.pdf  minutes_topics.md/.pdf  topics.md
+    最外層  audio.wav  transcript.pdf  minutes_transcript.pdf  minutes_topics.pdf
+    detail/ 其他中間檔（逐字稿 txt/json、會議記錄 md、階段摘要、topics.md、chunks 等）
 
 安裝：
     pip install faster-whisper sounddevice soundfile reportlab requests numpy
@@ -170,6 +169,8 @@ def build_parser():
     g.add_argument("--num-ctx", type=int, default=8192, help="ollama 上下文長度")
     g.add_argument("--llm-timeout", type=float, default=180,
                    help="AI 連續幾秒完全沒有回應就放棄這次請求（預設 180）。只要 AI 還在持續輸出就不會逾時；錄音不受影響")
+    g.add_argument("--llm-progress-sec", type=float, default=10,
+                   help="Ollama 處理中每幾秒顯示一次進度（預設 10；0=不顯示）")
     g.add_argument("--llm-context", type=int, default=None,
                    help="告訴程式模型的上下文長度（token），用來決定逐字稿能不能一次放入；預設：ollama 取 num-ctx，雲端 100000")
     g.add_argument("--minutes-backend", default=None,

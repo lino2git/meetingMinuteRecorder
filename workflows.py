@@ -18,7 +18,7 @@ from pathlib import Path
 import asr
 import llm
 from chunks import ChunkStore, rebuild_merged
-from common import fmt_time, segments_to_text
+from common import detail_dir, fmt_time, segments_to_text
 from prompts import load_prompts
 from analysis import Analyzer
 from live_pipeline import LivePipeline
@@ -48,8 +48,8 @@ def output_lang(args) -> str:
 # 寫出逐字稿的 txt、json、pdf
 def write_transcript(args, out: Path, segments):
     transcript = segments_to_text(segments)
-    (out / "transcript.txt").write_text(transcript, encoding="utf-8")
-    (out / "transcript.json").write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
+    (detail_dir(out) / "transcript.txt").write_text(transcript, encoding="utf-8")
+    (detail_dir(out) / "transcript.json").write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
     make_pdf(out / "transcript.pdf", f"{args.title} - 逐字稿", [("", transcript)])
 
 
@@ -141,7 +141,7 @@ def mode_session(args, out: Path, live: bool):
             print("⚠️ 沒有辨識到任何內容。")
             return
         source = "live" if live_segments and segments is live_segments else "full"
-        (out / "transcript_source.txt").write_text(source, encoding="utf-8")   # retry 依此決定是否更新逐字稿
+        (detail_dir(out) / "transcript_source.txt").write_text(source, encoding="utf-8")   # retry 依此決定是否更新逐字稿
         finish(args, out, segments, an, store)                                           # 7
     except KeyboardInterrupt:
         print(f"\n⏹️ 已中斷。原始音檔已保留：{audio_path}\n"
@@ -183,7 +183,8 @@ def mode_process(args, out: Path, src: Path):
 # 補轉成功後更新逐字稿並讓舊階段摘要失效
 def refresh_live_transcript(args, session: Path, merged: list):
     """補轉成功後：若整場逐字稿來自錄音中的區段，就用新內容更新它，並讓舊的階段摘要失效。"""
-    tj, marker = session / "transcript.json", session / "transcript_source.txt"
+    detail = detail_dir(session)
+    tj, marker = detail / "transcript.json", detail / "transcript_source.txt"
     if not tj.is_file():
         return
     if marker.is_file():
@@ -193,7 +194,7 @@ def refresh_live_transcript(args, session: Path, merged: list):
     if not from_live or json.loads(tj.read_text(encoding="utf-8")) == merged:
         return
     write_transcript(args, session, merged)
-    (session / "stages.json").unlink(missing_ok=True)
+    (detail / "stages.json").unlink(missing_ok=True)
     print("📝 逐字稿已更新。要讓會議記錄納入補回的內容，請執行 retry --retry-minutes。")
 
 
@@ -250,7 +251,7 @@ def mode_retry(args):
             print("✅ 所有段落都已完成，沒有需要補跑的。")
 
     if args.retry_minutes:
-        tj = session / "transcript.json"
+        tj = detail_dir(session) / "transcript.json"
         if not tj.is_file():
             raise SystemExit("❌ 找不到 transcript.json（整場文字稿還沒產生過）。請改用：python meeting.py process --audio ...")
         segments = json.loads(tj.read_text(encoding="utf-8"))

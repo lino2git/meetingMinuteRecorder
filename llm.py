@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 
 log = builtins.print      # meeting.py 會換成「會避開錄音狀態列」的 print
-HEARTBEAT_SEC = 30.0      # 等待多久開始印「還在等」
+PROGRESS_SEC = 10.0       # 每隔幾秒印一次處理進度（可用 --llm-progress-sec 覆蓋）
 
 
 # AI 長時間沒有回應的例外
@@ -79,7 +79,7 @@ def _ollama(prompt: str, args, model: str, cancel, label: str) -> str:
     what = f"：{label}" if label else ""
     log(f"🤖 Ollama 處理中{what}（模型 {model}；連續 {timeout:.0f} 秒沒有回應就放棄）")
 
-    box = {"last": time.time(), "resp": None, "text": None, "err": None, "abort": False}
+    box = {"last": time.time(), "resp": None, "text": None, "err": None, "abort": False, "chars": 0}
     done = threading.Event()
 
     # 背景執行緒：送出請求並收集串流回應
@@ -105,6 +105,7 @@ def _ollama(prompt: str, args, model: str, cancel, label: str) -> str:
                 if d.get("error"):
                     raise RuntimeError(f"Ollama 錯誤：{d['error']}")
                 parts.append(d.get("response", ""))
+                box["chars"] += len(parts[-1])
                 if d.get("done"):
                     break
             box["text"] = "".join(parts).strip()
@@ -120,8 +121,10 @@ def _ollama(prompt: str, args, model: str, cancel, label: str) -> str:
 
     threading.Thread(target=worker, name="ollama-request", daemon=True).start()
 
-    last_print = time.time()
-    while not done.wait(1.0):
+    interval = getattr(args, "llm_progress_sec", None)
+    interval = PROGRESS_SEC if interval is None else float(interval)
+    start = last_print = time.time()
+    while not done.wait(min(1.0, interval or 1.0)):
         if cancel is not None and cancel.is_set():
             _abort(box)
             raise LLMCancelled("已取消")
@@ -129,9 +132,11 @@ def _ollama(prompt: str, args, model: str, cancel, label: str) -> str:
         if idle >= timeout:
             _abort(box)
             raise LLMTimeout(f"Ollama 超過 {timeout:.0f} 秒沒有回應，已放棄這次請求")
-        if idle >= HEARTBEAT_SEC and time.time() - last_print >= HEARTBEAT_SEC:
-            log(f"⏳ Ollama 已 {idle:.0f} 秒沒有回應（{timeout:.0f} 秒會放棄）{what}")
-            last_print = time.time()
+        now = time.time()
+        if interval and now - last_print >= interval:
+            state = f"已產生 {box['chars']} 字" if box["chars"] else "尚未開始輸出（可能在載入模型或讀取內容）"
+            log(f"⏳ 已執行 {now - start:.0f} 秒｜{state}｜距上次回應 {idle:.0f}/{timeout:.0f} 秒{what}")
+            last_print = now
     if box["err"] is not None:
         raise box["err"]
     return box["text"] or ""
