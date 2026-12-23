@@ -80,6 +80,10 @@ from workflows import mode_record, mode_session, mode_process, mode_retry
 llm.log = print  # LLM progress messages share the UI's status-line-safe output.
 
 
+# 沒給 --config 時自動讀取的設定檔（和 meeting.py 同資料夾）
+DEFAULT_CONFIG = Path(__file__).resolve().with_name("meeting_config.jsonc")
+
+
 # Priority values are configured once here and applied inside each worker thread.
 THREAD_PRIORITIES = {"recording": 1, "background": -1}
 
@@ -102,7 +106,7 @@ def build_parser():
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog=__doc__)
     p.add_argument("mode", choices=["devices", "record", "live", "batch", "process", "retry"])
-    p.add_argument("--config", help="JSON 設定檔（可含註解；命令列參數優先）")
+    p.add_argument("--config", help="JSON 設定檔（可含註解；命令列參數優先）。不指定時讀取同資料夾的 meeting_config.jsonc")
     p.add_argument("--audio", help="process 模式使用的錄音檔")
     p.add_argument("--session", help="retry 模式：某場會議的輸出資料夾")
     p.add_argument("--retry-minutes", action="store_true", help="retry 模式：也重新產生會議記錄（不重跑 Whisper）")
@@ -193,8 +197,10 @@ def parse():
     pre.add_argument("--config")
     known, _ = pre.parse_known_args()
     p = build_parser()
-    if known.config:
-        apply_config_defaults(p, known.config, log=print)
+    config = known.config or (DEFAULT_CONFIG if DEFAULT_CONFIG.is_file() else None)
+    if config:
+        print(f"⚙️ 使用設定檔：{config}")
+        apply_config_defaults(p, config, log=print)
     return p.parse_args()
 
 

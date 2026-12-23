@@ -1,18 +1,34 @@
-// 流程層設定。ASR 與 LLM 設定會先從各自檔案載入；本檔同名欄位優先。
-// 命令列參數優先於所有設定檔。
+// 預設設定檔：執行 meeting.py 時自動讀取。
+// 優先順序：命令列參數 > 本檔 > asr_config / llm_config > 程式預設
 {
-  "asr_config": "asr_config.example.jsonc", // ASR 設定檔路徑；相對路徑以本檔所在資料夾為準
-  "llm_config": "llm_config.example.jsonc", // LLM 設定檔路徑；相對路徑以本檔所在資料夾為準
-  "title": "週會",                       // 會議標題；用於 PDF 標題
-  "outdir": "meetings",                  // 輸出根目錄；每場會議會建立時間戳子資料夾
-  "mic": null,                            // 麥克風編號或名稱；null 時互動選擇
-  "non_interactive": false,               // true 時不詢問麥克風或開始錄音確認
-  "prompts": "default",                   // prompts.py 內建提示詞組名稱，或自訂 JSON 提示詞檔路徑
-  "chunk_min": 5,                          // live 模式每段錄音分鐘數
-  "overlap_sec": 2,                        // 相鄰錄音區段重疊秒數；有助降低切段漏字
-  "save_chunk_audio": true,                // 是否另外保存每段音訊，供 retry 使用
-  "chunk_notes": true,                     // live 模式是否為每個轉錄區段產生即時重點
-  "stage_minutes": 10,                     // 全場逐字稿分成幾分鐘一段產生階段摘要
-  "recording_thread_priority": 1,          // Windows 錄音執行緒優先權；1 高於一般，0 一般，-1 低於一般
-  "background_thread_priority": -1         // Windows ASR/LLM 背景執行緒優先權；1 高於一般，0 一般，-1 低於一般
+  "asr_config": "asr_config.example.jsonc", // ASR 設定檔；相對路徑以本檔所在資料夾為準
+  "llm_config": "llm_config.example.jsonc", // LLM 設定檔；相對路徑以本檔所在資料夾為準
+
+  // ---------- 語音辨識與 AI 模型（覆蓋子設定檔的同名欄位） ----------
+  // 台語專用的 Breeze-ASR-26；第一次使用會自動下載。命令列：--asr-model
+  "asr_model": "phate334/Breeze-ASR-26-int8-CT2",
+  // 8 個 token 組成的片段不可重複出現；0 = 關閉。命令列：--no-repeat-ngram-size
+  "no_repeat_ngram_size": 8,
+  // 摘要與會議記錄的 Ollama 模型（先執行 ollama pull qwen2.5:7b）。命令列：--llm-model
+  "llm_model": "qwen2.5:7b",
+
+  // ---------- 會議流程 ----------
+  "title": "週會",                  // 會議標題；用於 PDF 標題
+  "outdir": "meetings",             // 輸出根目錄；每場會議建立時間戳子資料夾
+  "mic": null,                      // 麥克風編號或名稱；null 時互動選擇
+  "non_interactive": false,         // true 時不詢問麥克風或開始錄音確認
+  "prompts": "default",             // 提示詞組名稱，或自訂 JSON 提示詞檔路徑
+  "chunk_min": 5,                   // live 模式每段錄音分鐘數
+  "overlap_sec": 2,                 // 相鄰區段重疊秒數；降低切段漏字
+  "save_chunk_audio": true,         // 是否保存每段音訊，供 retry 使用
+  // false = 錄音中只轉文字、不呼叫 AI；停止後的摘要和會議記錄照常產生
+  // 命令列：--chunk-notes / --no-chunk-notes
+  "chunk_notes": false,              // 區段重點：live 模式錄音中，每切一段（chunk_min 分鐘）是否請 AI 寫 2～3 行重點
+                                     // true  = 開會中可隨時看到討論摘要，但 ASR 和 LLM 會同時占用顯示卡記憶體
+									 // false = 錄音中只轉文字、不呼叫 AI；停止後的階段摘要和會議記錄照常產生             
+  "stage_minutes": 10,              // 每幾分鐘產生一段階段摘要
+
+  // ---------- 執行緒優先權（Windows）：1 高於一般，0 一般，-1 低於一般 ----------
+  "recording_thread_priority": 1,   // 錄音
+  "background_thread_priority": -1  // ASR / LLM 背景工作（最後一項，後面不加逗號）
 }
